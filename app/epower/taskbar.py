@@ -4,38 +4,38 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .config import CliOptions, credentials_from_env, resolve_target
 from .errors import CCNUEWError, ConfigError
+from .menu import ACTION_OPEN, ACTION_PAY, ACTION_QUIT, ACTION_REFRESH, BandMenu
 from .widget import (
     alert_cleared,
     alert_due,
     balance_value,
+    band_color,
     band_text,
     band_text_variants,
+    breath_enabled,
+    fullscreen_active,
     next_refresh_minutes,
-    text_color,
 )
 
 WIN = sys.platform == "win32"
-AUTOSTART_KEY = r"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-AUTOSTART_NAME = "ccnu-epower-band"
 ALIGN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
 ALIGN_VALUE = "TaskbarAl"
 ALIGNMENTS = {"left": 0, "center": 1}
-ACTION_REFRESH = 1
-ACTION_OPEN = 2
-ACTION_QUIT = 3
 LIGHT_TASKBAR = (243, 243, 243)
 DARK_TASKBAR = (32, 32, 32)
 RESTART_DELAY_SECONDS = 3.0
+RECOVER_DELAY_SECONDS = 1.0
 KEEP_ON_TOP_SECONDS = 1.0
+BREATH_STEP_SECONDS = 0.25
+MENU_POLL_SECONDS = 0.05
+KEEP_ON_TOP_TICKS = int(KEEP_ON_TOP_SECONDS / BREATH_STEP_SECONDS)
 
 
 def taskbar_is_light() -> bool:
@@ -52,18 +52,6 @@ def taskbar_is_light() -> bool:
         return False
 
 
-def collect_once() -> dict[str, Any]:
-    """Run one query and write the JSON report."""
-    from .cli import query, write_report
-
-    target = resolve_target(CliOptions())
-    if target is None:
-        raise ConfigError("缺少目标宿舍：请在 .env 设置 CCNU_METER_ID 或四个房间变量")
-    report = query(credentials_from_env(), target)
-    write_report(report)
-    return report
-
-
 class TaskbarApp:
     """Owns the band window, the cached report, and the refresh thread."""
 
@@ -76,18 +64,19 @@ class TaskbarApp:
         self.message = ""
         self.quit_requested = False
         self.alerted = False
+        self.breathing = breath_enabled()
+        self.fullscreen = False
+        self.menu = BandMenu(self._on_command)
         self.band = Band(
             band_text(None),
-            text_color(None, self.light),
+            band_color(None, self.background, 0.0, self.light, self.breathing),
             self.background,
-            on_left_click=self.open_report,
             on_right_click=self.show_menu,
         )
         self._stop = threading.Event()
 
     def run(self) -> int:
         if not self.band.create():
-            print("找不到任务栏，无法显示电费", file=sys.stderr)
             return 1
         for target in (self._loop, self._tick):
             threading.Thread(target=target, daemon=True).start()
@@ -101,16 +90,40 @@ class TaskbarApp:
             self._stop.wait(next_refresh_minutes(self.report) * 60)
 
     def _tick(self) -> None:
+        tick = 0
+        while not self._stop.is_set():
+            self._step(tick)
+            tick += 1
+            self._stop.wait(
+                MENU_POLL_SECONDS if self.menu.open.is_set() else BREATH_STEP_SECONDS
+            )
+
+    def _step(self, tick: int) -> None:
+        """Breathe once, and keep the band and any open menu above the taskbar.
+
+        Nothing measures or moves the band while the menu is open: the menu
+        pixels read as taskbar icons, and a fresh placement buries the menu.
+        """
         from . import win32
 
-        while not self._stop.is_set():
-            self._fit()
-            if not win32.is_above(self.band.hwnd, self.band.shell):
-                self.band.keep_on_top()
-            self._stop.wait(KEEP_ON_TOP_SECONDS)
+        if self.menu.open.is_set():
+            self.menu.poll()
+            self.menu.raise_up()
+            return
+        self._track_fullscreen(win32)
+        if self.fullscreen:
+            return
+        self.band.repaint(self._color())
+        if tick % KEEP_ON_TOP_TICKS:
+            return
+        self._fit()
+        if not win32.is_above(self.band.hwnd, self.band.shell):
+            self.band.keep_on_top()
 
     def refresh(self) -> None:
         """Fetch a new report and repaint the band."""
+        from .cli import collect_once
+
         try:
             report = collect_once()
         except (CCNUEWError, ConfigError) as exc:
@@ -125,9 +138,29 @@ class TaskbarApp:
         self._fit()
         self._alert(balance_value(report))
 
+    def _track_fullscreen(self, win32: Any) -> None:
+        """Hide the band while a fullscreen app owns the screen."""
+        fullscreen = fullscreen_active(
+            win32.user_notification_state(), win32.foreground_covers_monitor()
+        )
+        if fullscreen == self.fullscreen:
+            return
+        self.fullscreen = fullscreen
+        if fullscreen:
+            self.band.hide()
+        else:
+            self._fit()
+
     def _fit(self) -> None:
+        if self.menu.open.is_set() or self.fullscreen:
+            return
         variants = band_text_variants(self.report)
-        self.band.fit(variants, text_color(self.report, self.light))
+        self.band.fit(variants, self._color())
+
+    def _color(self) -> tuple[int, int, int]:
+        """Return the band colour at the current breath phase."""
+        now = time.monotonic()
+        return band_color(self.report, self.background, now, self.light, self.breathing)
 
     def _alert(self, value: Optional[float]) -> None:
         if alert_cleared(value):
@@ -146,37 +179,23 @@ class TaskbarApp:
             os.startfile(path)  # noqa: S606
 
     def show_menu(self) -> None:
-        from . import win32
-
         status = self.message or band_text(self.report)
-        win32.show_menu(
-            self.band.hwnd,
-            [
-                (status, 0, True),
-                (None, 0, False),
-                ("立即刷新", ACTION_REFRESH, False),
-                ("打开报告", ACTION_OPEN, False),
-                ("退出", ACTION_QUIT, False),
-            ],
-            self._on_command,
-        )
+        self.menu.show(self.band.hwnd, status, dark=not self.light)
 
     def _on_command(self, command: int) -> None:
         if command == ACTION_REFRESH:
             threading.Thread(target=self.refresh, daemon=True).start()
+        elif command == ACTION_PAY:
+            from .cli import open_url, pay_url_for
+
+            url = pay_url_for(None)
+            if url:
+                open_url(url)
         elif command == ACTION_OPEN:
             self.open_report()
         elif command == ACTION_QUIT:
             self.quit_requested = True
             self.band.close()
-
-
-def autostart_target() -> str:
-    """Return the command line that starts the band at logon."""
-    python = Path(sys.executable)
-    windowless = python.with_name("pythonw.exe")
-    executable = windowless if windowless.exists() else python
-    return subprocess.list2cmdline([str(executable), "-m", "epower.taskbar"])
 
 
 def set_taskbar_alignment(side: str) -> None:
@@ -185,35 +204,6 @@ def set_taskbar_alignment(side: str) -> None:
 
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, ALIGN_KEY) as key:
         winreg.SetValueEx(key, ALIGN_VALUE, 0, winreg.REG_DWORD, ALIGNMENTS[side])
-
-
-def install_autostart() -> str:
-    import winreg
-
-    command = autostart_target()
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
-        winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, command)
-    return command
-
-
-def uninstall_autostart() -> bool:
-    import winreg
-
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            winreg.DeleteValue(key, AUTOSTART_NAME)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _silence_missing_streams() -> None:
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -237,8 +227,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     from dotenv import load_dotenv
 
+    from .autostart import install_autostart, uninstall_autostart
+    from .bandlog import setup, silence_streams
+
     args = build_parser().parse_args(argv)
-    _silence_missing_streams()
+    silence_streams()
     if not WIN:
         print("epower-band 只支持 Windows", file=sys.stderr)
         return 1
@@ -261,12 +254,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     from . import win32
 
+    logger = setup()
     win32.enable_dpi_awareness()
     while True:
-        code = TaskbarApp().run()
-        if code == 0 or win32.taskbar_present():
-            return code
-        time.sleep(RESTART_DELAY_SECONDS)
+        app = TaskbarApp()
+        code = app.run()
+        if code == 0:
+            return 0
+        ready = win32.taskbar_present()
+        logger.warning("band stopped (code %s, taskbar %s), rebuilding", code, ready)
+        time.sleep(RECOVER_DELAY_SECONDS if ready else RESTART_DELAY_SECONDS)
 
 
 def project_root() -> Optional[Path]:

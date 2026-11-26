@@ -27,7 +27,6 @@ from .win32 import (
     TRANSPARENT,
     WM_DESTROY,
     WM_ERASEBKGND,
-    WM_LBUTTONUP,
     WM_MOUSEACTIVATE,
     WM_PAINT,
     WM_PRINTCLIENT,
@@ -53,13 +52,11 @@ class Band:
         text: str,
         color: Color,
         background: Color,
-        on_left_click: Optional[Callable[[], None]] = None,
         on_right_click: Optional[Callable[[], None]] = None,
     ) -> None:
         self.text = text
         self.color = color
         self.background = background
-        self.on_left_click = on_left_click
         self.on_right_click = on_right_click
         self.hwnd: Optional[int] = None
         self.shell: Optional[int] = None
@@ -192,6 +189,14 @@ class Band:
         if changed:
             user32.InvalidateRect(self.hwnd, None, True)
 
+    def repaint(self, color: Color) -> None:
+        """Recolour the band without moving it."""
+        if color == self.color:
+            return
+        self.color = color
+        if self.hwnd and self.shown:
+            user32.InvalidateRect(self.hwnd, None, True)
+
     def hide(self) -> None:
         """Take the band off the taskbar."""
         if not self.shown:
@@ -257,9 +262,6 @@ class Band:
             return 0
         if msg == WM_PRINTCLIENT:
             self._draw(wintypes.HDC(wparam))
-            return 0
-        if msg == WM_LBUTTONUP and self.on_left_click:
-            self.on_left_click()
             return 0
         if msg == WM_RBUTTONUP and self.on_right_click:
             self.on_right_click()

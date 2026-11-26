@@ -123,6 +123,8 @@ terms.
 | `CCNU_ROOM` | none | Room name |
 | `CCNU_LOG_LEVEL` | `WARNING` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `CCNU_REFRESH_MINUTES` | `60` | Band refresh interval |
+| `CCNU_BREATH` | `on` | `off` keeps the band a single colour |
+| `CCNU_PAY_URL` | frontend entry | Recharge page. See [Recharge page](#recharge-page) |
 
 ## Usage
 
@@ -141,6 +143,8 @@ uv run epower -m 1000.000000.1
 | `-f`, `--floor` | Floor number |
 | `-r`, `--room` | Room name, substring match |
 | `-m`, `--meter-id` | Meter ID, skips room discovery |
+| `--pay` | Open the recharge page, then exit |
+| `--print-pay-url` | Print the recharge page address, then exit |
 
 The report goes to `output/latest.json` and overwrites the previous file.
 
@@ -157,6 +161,45 @@ The report goes to `output/latest.json` and overwrites the previous file.
 | `errors` | Endpoints that failed during this run |
 
 The command prints a warning when the balance is below 20 CNY.
+
+## Recharge page
+
+The tool cannot pay for you, but it can take you there.
+
+```bash
+uv run epower --pay              # open the recharge page
+uv run epower --print-pay-url    # print the address
+```
+
+Right click the band and pick 去充值 for the same jump. The address comes from
+`CCNU_PAY_URL`, and the fields under [Target room](#target-room) fill the
+placeholders:
+
+| Placeholder | Value |
+| --- | --- |
+| `{meter_id}` | Meter ID |
+| `{area_id}` | Campus code |
+| `{area_name}` | Campus name |
+| `{building_name}` | Building name |
+| `{floor}` | Floor number |
+| `{room_name}` | Room name |
+| `{room_id}` | Room ID from the report |
+
+A placeholder stays in the address when its value is unknown, so a gap shows up
+instead of vanishing. Values are URL encoded.
+
+The account and the recharge flow live in the platform frontend, which the tool
+does not touch. To capture the deep link, open the platform on campus, walk to
+the recharge page, and copy the address bar with the field values replaced by
+placeholders:
+
+```ini
+CCNU_PAY_URL=https://example.edu/charge?meterId={meter_id}&roomId={room_id}
+```
+
+The platform root answers with a bare `ok`, so the default points at the
+frontend entry instead. Point `CCNU_PAY_URL` at the recharge page itself once
+you have copied its address.
 
 ## Taskbar band
 
@@ -193,14 +236,31 @@ uv run epower-band --taskbar-align center   # app icons in the middle
 
 - The band sits at the left edge, so the widest text has about 500 px of
   room before the app icons reach it.
-- Left click opens `output/latest.json`.
-- Right click refreshes, opens the report, or quits.
+- Left click does nothing. Everything sits in the right-click menu.
+- Right click refreshes, opens the recharge page, opens the report, or quits.
 - The notification repeats only after the balance goes back above 20 CNY.
   Windows drops balloons from hidden icons, so a tray icon shows for 15
   seconds around the balloon and then goes away.
 - A refresh runs every 60 minutes. Set `CCNU_REFRESH_MINUTES` to change it.
 - A failed fetch retries after 5 minutes. The band stays red only while the
   balance is unknown. A failed sub-query does not change the colour.
+
+### Breathing
+
+The band breathes while the data is fresh. The period and the depth come from
+the report, so a low balance looks restless and a dead meter looks asleep.
+
+| State | Period | Depth | Reads as |
+| --- | --- | --- | --- |
+| Balance at or above 20 CNY | 4 s | 12 % | Calm |
+| Balance below 20 CNY | 2 s | 30 % | Restless |
+| Last reading older than 24 hours | 8 s | 12 % | Sleepy |
+| Meter offline, or no balance | still | 0 | Asleep |
+
+Each breath fades the text toward the taskbar colour, so the band never blinks.
+The band repaints four times a second, and only when the shade changes.
+
+Set `CCNU_BREATH=off` to keep the text a single colour.
 
 ### Start at logon
 

@@ -20,9 +20,11 @@ FLOOR_ENV = "CCNU_FLOOR"
 ROOM_ENV = "CCNU_ROOM"
 METER_ID_ENV = "CCNU_METER_ID"
 LOG_LEVEL_ENV = "CCNU_LOG_LEVEL"
+PAY_URL_ENV = "CCNU_PAY_URL"
 
 DEFAULT_SYS_ID = "999"
 DEFAULT_LOG_LEVEL = "WARNING"
+DEFAULT_PAY_URL = "https://jnb.ccnu.edu.cn/ICBS_V2/"
 
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_RETRIES = 3
@@ -73,6 +75,11 @@ class CliOptions:
 
 def _source(env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
     return os.environ if env is None else env
+
+
+def pay_url_from_env(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return the configured recharge page, or the platform home page."""
+    return _source(env).get(PAY_URL_ENV, "").strip() or DEFAULT_PAY_URL
 
 
 def credentials_from_env(env: Optional[Mapping[str, str]] = None) -> Credentials:

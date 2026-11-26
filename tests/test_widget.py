@@ -1,9 +1,17 @@
 import sys
+from datetime import datetime
 
 import pytest
 
-from epower.taskbar import autostart_target, taskbar_is_light
+from epower.autostart import autostart_target
+from epower.taskbar import taskbar_is_light
 from epower.widget import (
+    BREATH_DEPTH,
+    BREATH_DEPTH_LOW,
+    BREATH_ENV,
+    BREATH_PERIOD_LOW_SECONDS,
+    BREATH_PERIOD_SECONDS,
+    BREATH_PERIOD_STALE_SECONDS,
     COLOR_ERROR,
     COLOR_LOW,
     COLOR_OK_DARK,
@@ -15,9 +23,15 @@ from epower.widget import (
     alert_cleared,
     alert_due,
     balance_value,
+    band_color,
     band_text,
     band_text_variants,
+    breath_color,
+    breath_enabled,
+    breath_phase,
+    breath_profile,
     fitting_text,
+    fullscreen_active,
     next_refresh_minutes,
     refresh_minutes,
     room_name,
@@ -147,15 +161,110 @@ def test_autostart_round_trip(monkeypatch):
     import contextlib
     import winreg
 
-    from epower import taskbar
+    from epower import autostart
 
     test_key = r"Software\ccnu-epower-test"
-    monkeypatch.setattr(taskbar, "AUTOSTART_KEY", test_key)
-    monkeypatch.setattr(taskbar, "AUTOSTART_NAME", "ccnu-epower-test")
+    monkeypatch.setattr(autostart, "AUTOSTART_KEY", test_key)
+    monkeypatch.setattr(autostart, "AUTOSTART_NAME", "ccnu-epower-test")
     try:
-        taskbar.install_autostart()
-        assert taskbar.uninstall_autostart() is True
-        assert taskbar.uninstall_autostart() is False
+        autostart.install_autostart()
+        assert autostart.uninstall_autostart() is True
+        assert autostart.uninstall_autostart() is False
     finally:
         with contextlib.suppress(FileNotFoundError):
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, test_key)
+
+
+def meter_report(money=74.39, status="电表-在线--合闸", read_at=None):
+    payload = report(money)
+    payload["balance"]["meter_status"] = status
+    if read_at is not None:
+        payload["balance"]["last_read_time"] = read_at
+    return payload
+
+
+def test_fullscreen_goes_by_the_shell_state_or_by_the_geometry():
+    assert fullscreen_active(5, False) is False
+    assert fullscreen_active(2, False) is False
+    assert fullscreen_active(3, False) is True
+    assert fullscreen_active(4, False) is True
+    assert fullscreen_active(0, True) is True
+    assert fullscreen_active(5, True) is True
+
+
+def test_breath_profile_breathes_when_online_and_safe():
+    assert breath_profile(report()) == (BREATH_PERIOD_SECONDS, BREATH_DEPTH)
+
+
+def test_breath_profile_quickens_when_the_balance_is_low():
+    low = report(LOW_BALANCE_THRESHOLD_RMB - 1)
+    assert breath_profile(low) == (BREATH_PERIOD_LOW_SECONDS, BREATH_DEPTH_LOW)
+
+
+def test_breath_profile_slows_down_on_a_stale_reading():
+    now = datetime(2026, 11, 15, 12, 0, 0)
+    payload = meter_report(read_at="2026-11-13 09:00:00")
+    assert breath_profile(payload, now) == (BREATH_PERIOD_STALE_SECONDS, BREATH_DEPTH)
+
+
+def test_breath_profile_stays_quick_when_the_reading_is_fresh():
+    now = datetime(2026, 11, 15, 12, 0, 0)
+    payload = meter_report(read_at="2026-11-15 11:43:11")
+    assert breath_profile(payload, now) == (BREATH_PERIOD_SECONDS, BREATH_DEPTH)
+
+
+def test_breath_profile_stops_when_the_meter_is_offline():
+    payload = meter_report(status="电表-离线--分闸")
+    assert breath_profile(payload) == (0.0, 0.0)
+
+
+def test_breath_profile_stops_without_a_balance():
+    assert breath_profile(None) == (0.0, 0.0)
+    assert breath_profile({"balance": {}}) == (0.0, 0.0)
+
+
+def test_breath_profile_ignores_an_unreadable_time():
+    payload = meter_report(read_at="yesterday")
+    assert breath_profile(payload) == (BREATH_PERIOD_SECONDS, BREATH_DEPTH)
+
+
+def test_breath_phase_runs_one_cycle():
+    assert breath_phase(BREATH_PERIOD_SECONDS, 0.0) == 0.0
+    assert breath_phase(BREATH_PERIOD_SECONDS, 2.0) == 0.5
+    assert breath_phase(BREATH_PERIOD_SECONDS, 4.0) == 0.0
+    assert breath_phase(0.0, 9.0) == 0.0
+
+
+def test_breath_color_returns_the_palette_at_the_cycle_edges():
+    assert breath_color((255, 255, 255), (0, 0, 0), 0.0, 0.5) == (255, 255, 255)
+    assert breath_color((255, 255, 255), (0, 0, 0), 1.0, 0.5) == (255, 255, 255)
+
+
+def test_breath_color_fades_halfway_through_the_breath():
+    assert breath_color((255, 255, 255), (0, 0, 0), 0.5, 0.5) == (128, 128, 128)
+
+
+def test_breath_color_keeps_the_colour_without_depth():
+    assert breath_color((220, 38, 38), (0, 0, 0), 0.5, 0.0) == (220, 38, 38)
+
+
+def test_breath_color_clamps_the_weight():
+    assert breath_color((255, 255, 255), (0, 0, 0), 0.5, 4.0) == (0, 0, 0)
+
+
+def test_breath_enabled_reads_the_env():
+    assert breath_enabled({}) is True
+    assert breath_enabled({BREATH_ENV: "off"}) is False
+    assert breath_enabled({BREATH_ENV: " OFF "}) is False
+    assert breath_enabled({BREATH_ENV: "on"}) is True
+
+
+def test_band_color_breathes_between_the_palette_and_the_background():
+    dark = (0, 0, 0)
+    assert band_color(report(), dark, 0.0, light_taskbar=False) == COLOR_OK_DARK
+    assert band_color(report(), dark, 2.0, light_taskbar=False) == (224, 224, 224)
+    assert (
+        band_color(report(), dark, 2.0, light_taskbar=False, breathing=False)
+        == COLOR_OK_DARK
+    )
+    assert band_color(None, dark, 2.0, light_taskbar=False) == COLOR_OK_DARK

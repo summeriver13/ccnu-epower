@@ -159,6 +159,21 @@ gdi32.GetTextExtentPoint32W.argtypes = [
     ctypes.c_int,
     ctypes.c_void_p,
 ]
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+MONITOR_DEFAULTTONEAREST = 2
+SHELL_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "EpowerTaskbarBand")
+GWL_STYLE = -16
+WS_CAPTION = 0x00C00000
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+shell32.SHQueryUserNotificationState.argtypes = [ctypes.c_void_p]
 kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 
@@ -186,6 +201,15 @@ class PAINTSTRUCT(ctypes.Structure):
         ("fRestore", wintypes.BOOL),
         ("fIncUpdate", wintypes.BOOL),
         ("rgbReserved", ctypes.c_byte * 32),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
     ]
 
 
@@ -220,66 +244,54 @@ def taskbar_present() -> bool:
     return bool(user32.FindWindowExW(shell, None, "TrayNotifyWnd", None))
 
 
+def user_notification_state() -> int:
+    """Return the shell's idea of what the user is doing, or 0 when unknown."""
+    state = ctypes.c_int(0)
+    if shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+        return 0
+    return state.value
+
+
+def monitor_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    """Return the full bounds of the monitor that holds the window."""
+    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return (0, 0, 0, 0)
+    box = info.rcMonitor
+    return (box.left, box.top, box.right, box.bottom)
+
+
+def foreground_covers_monitor() -> bool:
+    """Return True when the foreground window fills its monitor."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    name = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, name, 64)
+    if name.value in SHELL_CLASSES:
+        return False
+    if user32.GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION:
+        return False
+    left, top, right, bottom = _window_rect(hwnd)
+    mleft, mtop, mright, mbottom = monitor_rect(hwnd)
+    return (
+        left <= mleft
+        and top <= mtop
+        and right >= mright
+        and bottom >= mbottom
+        and (right - left) > 0
+    )
+
+
 def _window_rect(hwnd: int) -> Tuple[int, int, int, int]:
     box = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(box))
     return (box.left, box.top, box.right, box.bottom)
 
 
-MF_STRING = 0x0000
-MF_GRAYED = 0x0001
-MF_SEPARATOR = 0x0800
-TPM_RETURNCMD = 0x0100
-TPM_RIGHTBUTTON = 0x0002
-WM_NULL = 0x0000
-
-user32.CreatePopupMenu.restype = wintypes.HMENU
-user32.AppendMenuW.restype = wintypes.BOOL
-user32.AppendMenuW.argtypes = [
-    wintypes.HMENU,
-    wintypes.UINT,
-    ctypes.c_size_t,
-    wintypes.LPCWSTR,
-]
-user32.TrackPopupMenu.restype = ctypes.c_int
-user32.TrackPopupMenu.argtypes = [
-    wintypes.HMENU,
-    wintypes.UINT,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    wintypes.HWND,
-    ctypes.c_void_p,
-]
-user32.DestroyMenu.argtypes = [wintypes.HMENU]
 user32.GetCursorPos.argtypes = [ctypes.c_void_p]
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.PostMessageW.argtypes = [
-    wintypes.HWND,
-    wintypes.UINT,
-    ctypes.c_size_t,
-    ctypes.c_ssize_t,
-]
-
-
-def show_menu(hwnd, items, on_command) -> None:
-    """Show a popup menu at the cursor and report the chosen command id."""
-    menu = user32.CreatePopupMenu()
-    for text, command, disabled in items:
-        if text is None:
-            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            continue
-        flags = MF_STRING | (MF_GRAYED if disabled else 0)
-        user32.AppendMenuW(menu, flags, command, text)
-    point = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(point))
-    user32.SetForegroundWindow(hwnd)
-    chosen = user32.TrackPopupMenu(
-        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, None
-    )
-    user32.PostMessageW(hwnd, WM_NULL, 0, 0)
-    user32.DestroyMenu(menu)
-    on_command(chosen)
 
 
 def is_above(window: Optional[int], other: int) -> bool:

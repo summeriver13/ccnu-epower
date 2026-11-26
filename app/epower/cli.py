@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
+import webbrowser
 from typing import Any, Optional, Sequence
 
 import requests
@@ -17,10 +19,12 @@ from .collect import collect_report
 from .config import (
     DEFAULT_LOG_LEVEL,
     LOG_LEVEL_ENV,
+    PAY_URL_ENV,
     CliOptions,
     Credentials,
     Target,
     credentials_from_env,
+    pay_url_from_env,
     resolve_target,
 )
 from .errors import CCNUEWError, ConfigError, NetworkError
@@ -31,6 +35,7 @@ from .report import (
     format_value,
     generate_json,
 )
+from .widget import pay_url, pay_values
 
 OUTPUT_DIR = "output"
 OUTPUT_FILE = "latest.json"
@@ -59,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--floor", type=int, help="楼层号")
     parser.add_argument("-r", "--room", help="房间名，支持模糊匹配")
     parser.add_argument("-m", "--meter-id", help="直接指定电表 ID，跳过房间发现")
+    parser.add_argument("--pay", action="store_true", help="打开电费充值页面，然后退出")
+    parser.add_argument(
+        "--print-pay-url", action="store_true", help="打印充值页面地址，然后退出"
+    )
     return parser
 
 
@@ -92,6 +101,62 @@ def write_report(report: dict[str, Any]) -> str:
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(generate_json(report))
     return path
+
+
+def cached_report() -> Optional[dict[str, Any]]:
+    """Return the last report on disk, or None."""
+    try:
+        with open(os.path.join(OUTPUT_DIR, OUTPUT_FILE), encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def target_location(target: Optional[Target]) -> dict[str, Any]:
+    """Return target fields under the keys that a report uses."""
+    if target is None:
+        return {}
+    return {
+        "meter_id": target.meter_id,
+        "area_id": target.area_id,
+        "building_name": target.building_name,
+        "floor": target.floor,
+        "room_name": target.room_name,
+    }
+
+
+def pay_url_for(target: Optional[Target]) -> str:
+    """Return the recharge page, preferring the location in the last report."""
+    report = cached_report()
+    location = report.get("location") if isinstance(report, dict) else None
+    return pay_url(pay_url_from_env(), pay_values(location or target_location(target)))
+
+
+def open_url(url: str) -> None:
+    """Open a URL in the default browser."""
+    if sys.platform == "win32":
+        os.startfile(url)  # noqa: S606
+    else:
+        webbrowser.open(url)
+
+
+def pay_page(options: CliOptions, print_only: bool = False) -> int:
+    """Open the recharge page, or print its address."""
+    try:
+        target = resolve_target(options)
+    except ConfigError as exc:
+        print(f"❌ {exc}")
+        return 1
+    url = pay_url_for(target)
+    if not url:
+        print(f"❌ 未配置充值页面：请在 .env 设置 {PAY_URL_ENV}")
+        return 1
+    if print_only:
+        print(url)
+        return 0
+    open_url(url)
+    print(f"🧾 已打开充值页面：{url}")
+    return 0
 
 
 def print_summary(report: dict[str, Any], json_path: str) -> None:
@@ -138,22 +203,35 @@ def query(credentials: Credentials, target: Target) -> dict[str, Any]:
     return collect_report(api, target)
 
 
+def collect_once() -> dict[str, Any]:
+    """Run one query for the configured target and write the JSON report."""
+    target = resolve_target(CliOptions())
+    if target is None:
+        raise ConfigError("缺少目标宿舍：请在 .env 设置 CCNU_METER_ID 或四个房间变量")
+    report = query(credentials_from_env(), target)
+    write_report(report)
+    return report
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     load_dotenv()
     configure_stdout()
     setup_logging()
     parser = build_parser()
     args = parser.parse_args(argv)
+    options = CliOptions(
+        meter_id=args.meter_id,
+        area=args.area,
+        building=args.building,
+        floor=args.floor,
+        room=args.room,
+    )
+
+    if args.pay or args.print_pay_url:
+        return pay_page(options, print_only=args.print_pay_url)
 
     try:
         credentials = credentials_from_env()
-        options = CliOptions(
-            meter_id=args.meter_id,
-            area=args.area,
-            building=args.building,
-            floor=args.floor,
-            room=args.room,
-        )
         target = resolve_target(options)
     except ConfigError as exc:
         print(f"❌ {exc}")
