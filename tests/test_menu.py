@@ -90,6 +90,14 @@ def isolated_alert_state(monkeypatch):
     monkeypatch.setattr(taskbar, "save_alerted", lambda alerted: None)
 
 
+@pytest.fixture(autouse=True)
+def dark_taskbar(monkeypatch):
+    """Keep theme detection off the host desktop."""
+    from epower import taskbar
+
+    monkeypatch.setattr(taskbar, "taskbar_is_light", lambda: False)
+
+
 def build_app():
     from epower.taskbar import TaskbarApp
 
