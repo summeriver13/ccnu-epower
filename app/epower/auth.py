@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import time
 from typing import Any, Optional
 
@@ -25,10 +26,15 @@ SM2_PUBLIC_KEY_HEX = (
 )
 
 JWT_EXPIRY_MARGIN_SECONDS = 60
+JWT_FALLBACK_TTL_SECONDS = 300
 
 
 def decode_jwt_payload(token: str) -> dict[str, Any]:
-    """Decode the payload section of a JWT without verifying its signature."""
+    """Decode the payload section of a JWT without verifying its signature.
+
+    The signature is never checked: the payload only feeds the exp cache, it
+    never authorises a request. A non-object payload decodes to an empty dict.
+    """
     try:
         parts = token.split(".")
         if len(parts) < 2:
@@ -37,10 +43,11 @@ def decode_jwt_payload(token: str) -> dict[str, Any]:
         padding = 4 - len(payload_b64) % 4
         if padding != 4:
             payload_b64 += "=" * padding
-        return json.loads(base64.urlsafe_b64decode(payload_b64))
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64))
     except (ValueError, TypeError, AttributeError):
         logger.debug("Failed to decode JWT payload", exc_info=True)
         return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 class SM2Auth:
@@ -50,6 +57,7 @@ class SM2Auth:
         self._session = session
         self._credentials = credentials
         self._jwt: Optional[str] = None
+        self._fetched_at = 0.0
         self._shared: Optional[tuple[str, str]] = None
         self._sm2 = sm2.CryptSM2(
             public_key=SM2_PUBLIC_KEY_HEX,
@@ -84,11 +92,13 @@ class SM2Auth:
             response = self._session.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
             response.raise_for_status()
             payload = response.json()
+        except requests.JSONDecodeError as exc:
+            raise ParseError(f"共享账号响应解析失败：{exc}") from exc
         except requests.RequestException as exc:
             raise NetworkError(f"获取共享账号失败：{exc}") from exc
-        except ValueError as exc:
-            raise ParseError(f"共享账号响应解析失败：{exc}") from exc
 
+        if not isinstance(payload, dict):
+            raise ParseError(f"共享账号响应不是对象：{type(payload).__name__}")
         data = payload.get("Data")
         if not isinstance(data, dict):
             raise ParseError(f"共享账号响应 Data 字段类型异常：{type(data).__name__}")
@@ -116,11 +126,18 @@ class SM2Auth:
             response = self._session.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
             response.raise_for_status()
             payload = response.json()
-        except requests.RequestException as exc:
-            raise NetworkError(f"JWT 认证请求失败：{exc}") from exc
-        except ValueError as exc:
+        except requests.JSONDecodeError as exc:
             raise ParseError(f"JWT 响应解析失败：{exc}") from exc
+        except requests.RequestException as exc:
+            # The URL carries p2=md5(password) and s=SM2 ciphertext, so only the
+            # endpoint and the failure kind may surface in the error text.
+            raise NetworkError(
+                f"JWT 认证请求失败 [{API_BASE}/v3/XINTFLG/SpecialSignIn]："
+                f"{type(exc).__name__}"
+            ) from None
 
+        if not isinstance(payload, dict):
+            raise ParseError(f"JWT 认证响应不是对象：{type(payload).__name__}")
         code = payload.get("Code")
         if code != 0:
             raise AuthError(
@@ -138,6 +155,7 @@ class SM2Auth:
             reason = data.get("Msg") if isinstance(data, dict) else ""
             raise AuthError(f"JWT 认证失败：{reason or '响应中未找到 access_Jwt'}")
         self._jwt = token
+        self._fetched_at = time.monotonic()
         logger.info("JWT obtained successfully")
         return token
 
@@ -151,10 +169,17 @@ class SM2Auth:
     def _is_cache_valid(self) -> bool:
         if not self._jwt:
             return False
-        expires_at = decode_jwt_payload(self._jwt).get("exp", 0)
-        if not expires_at:
-            return False
+        expires_at = decode_jwt_payload(self._jwt).get("exp")
+        if not _finite(expires_at):
+            return time.monotonic() - self._fetched_at < JWT_FALLBACK_TTL_SECONDS
         if time.time() < (expires_at - JWT_EXPIRY_MARGIN_SECONDS):
             return True
         logger.info("Cached JWT expired or expiring soon, re-authenticating")
         return False
+
+
+def _finite(value: Any) -> bool:
+    """Return True for a real number, rejecting bools, NaN, and infinity."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)

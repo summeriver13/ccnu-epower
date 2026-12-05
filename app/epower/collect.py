@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -36,15 +37,17 @@ DAY_CHARGE_KEYS = ("dayUseMeony", "dayUseMoney", "money", "charge", "cost")
 
 
 def extract_float(data: dict[str, Any], *keys: str) -> Optional[float]:
-    """Return the first value that converts to float, else None."""
+    """Return the first finite value that converts to float, else None."""
     for key in keys:
         raw = data.get(key)
         if raw is None or raw == "":
             continue
         try:
-            return float(raw)
+            value = float(raw)
         except (ValueError, TypeError):
             continue
+        if math.isfinite(value):
+            return value
     return None
 
 

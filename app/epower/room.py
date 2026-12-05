@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .client import NewAPI
 from .config import Target
-from .errors import NotFoundError
+from .errors import NotFoundError, ParseError
 
 logger = logging.getLogger("ccnu_epower")
 
@@ -45,8 +45,8 @@ def resolve_room(api: NewAPI, target: Target) -> RoomLocation:
         scope=f"在 {area_name} 中",
         label="建筑",
     )
-    building_id = building["ArchitectureID"]
-    building_name = building[BUILDING_KEY]
+    building_id = _required(building, "ArchitectureID", "建筑")
+    building_name = _required(building, BUILDING_KEY, "建筑")
     logger.info("Matched building: %s (ID: %s)", building_name, building_id)
 
     rooms = api.get_room_list(building_id, target.floor)
@@ -57,8 +57,8 @@ def resolve_room(api: NewAPI, target: Target) -> RoomLocation:
         scope=f"在 {building_name} 第 {target.floor} 层中",
         label="房间",
     )
-    room_id = room["RoomNo"]
-    room_name = room[ROOM_KEY]
+    room_id = _required(room, "RoomNo", "房间")
+    room_name = _required(room, ROOM_KEY, "房间")
     logger.info("Matched room: %s (ID: %s)", room_name, room_id)
 
     meter_id = _meter_id(api, room_name, room_id)
@@ -102,15 +102,36 @@ def _select_unique(
     return matched[0]
 
 
+def _required(item: Mapping[str, Any], key: str, label: str) -> str:
+    """Return a required field as a string, or raise ParseError."""
+    value = item.get(key)
+    if value is None or value == "":
+        raise ParseError(f"{label}记录缺少字段 {key}")
+    return str(value)
+
+
 def _meter_id(api: NewAPI, room_name: str, room_id: str) -> str:
     meter_info = api.get_room_meter_info(room_id)
-    meters = meter_info.get("meterList", [])
+    meters = meter_info.get("meterList")
+    if meters is None:
+        meters = []
+    if not isinstance(meters, list):
+        raise ParseError(f"房间 {room_name} 的 meterList 不是数组")
     if not meters:
         raise NotFoundError(
             f"房间 {room_name} (ID: {room_id}) 未绑定电表，"
             f"请先在浏览器中绑定房间后再试。"
         )
-    meter_id = str(meters[0].get("meterId", ""))
+    if len(meters) > 1:
+        raise NotFoundError(
+            f"房间 {room_name} (ID: {room_id}) 绑定了 {len(meters)} 个电表，"
+            f"请用 -m 或 CCNU_METER_ID 指定要查询的电表。"
+        )
+    meter = meters[0]
+    if not isinstance(meter, dict):
+        raise ParseError(f"房间 {room_name} 的电表记录不是对象")
+    raw = meter.get("meterId")
+    meter_id = "" if raw is None else str(raw).strip()
     if not meter_id:
         raise NotFoundError(f"房间 {room_name} 的电表 ID 为空")
     logger.info("Meter ID: %s", meter_id)

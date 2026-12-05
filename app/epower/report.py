@@ -5,8 +5,17 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-LOW_BALANCE_THRESHOLD_RMB = 20.0
 MISSING = "-"
+RECHARGE_FIELDS = (
+    "orderTime",
+    "orderMoney",
+    "orderState",
+    "orderCashtype",
+    "orderFlag",
+    "orderBasePrice",
+    "attachPrice",
+    "sewage_rmb",
+)
 
 
 def format_money(value: Optional[float]) -> str:
@@ -21,6 +30,18 @@ def format_value(value: Any, default: str = MISSING) -> str:
     if value is None or value == "":
         return default
     return str(value)
+
+
+def safe_recharge_history(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep the display fields, dropping account and bank identifiers."""
+    records = report.get("recharge_history")
+    if not isinstance(records, list):
+        return []
+    return [
+        {key: record[key] for key in RECHARGE_FIELDS if key in record}
+        for record in records
+        if isinstance(record, dict)
+    ]
 
 
 def generate_json(report: dict[str, Any]) -> str:
@@ -38,7 +59,8 @@ def generate_json(report: dict[str, Any]) -> str:
         },
         "daily_usage": report["daily_usage"],
         "monthly_bills": report["monthly_bills"],
-        "recharge_history": report.get("recharge_history", []),
+        "recharge_history": safe_recharge_history(report),
         "errors": report["errors"],
     }
-    return json.dumps(output, ensure_ascii=False, indent=2)
+    # NaN and Infinity are not JSON; fail instead of writing an invalid file.
+    return json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False)

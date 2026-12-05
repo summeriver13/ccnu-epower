@@ -2,12 +2,13 @@ import base64
 import json
 
 import pytest
+import requests
 from gmssl import sm2
 
 from epower import auth
 from epower.auth import SM2Auth, decode_jwt_payload
 from epower.config import Credentials
-from epower.errors import AuthError, ParseError
+from epower.errors import AuthError, NetworkError, ParseError
 
 
 def make_token(payload: dict) -> str:
@@ -22,6 +23,11 @@ def test_decode_jwt_payload_roundtrip():
 def test_decode_invalid_token_returns_empty():
     assert decode_jwt_payload("not-a-token") == {}
     assert decode_jwt_payload("") == {}
+
+
+def test_decode_non_object_payload_returns_empty():
+    body = base64.urlsafe_b64encode(b"[1, 2]").decode().rstrip("=")
+    assert decode_jwt_payload(f"header.{body}.signature") == {}
 
 
 def credentials() -> Credentials:
@@ -62,6 +68,37 @@ def test_cache_invalid_inside_margin(monkeypatch):
     signer._jwt = make_token({"exp": 1000})
     monkeypatch.setattr(auth.time, "time", lambda: 1000 - 30)
     assert signer._is_cache_valid() is False
+
+
+def test_cache_falls_back_to_a_short_ttl_without_exp(monkeypatch):
+    signer = SM2Auth(session=None, credentials=credentials())  # type: ignore[arg-type]
+    signer._jwt = make_token({"sub": "user"})
+    signer._fetched_at = 100.0
+    monkeypatch.setattr(auth.time, "monotonic", lambda: 399.9)
+    assert signer._is_cache_valid() is True
+    monkeypatch.setattr(auth.time, "monotonic", lambda: 400.0)
+    assert signer._is_cache_valid() is False
+
+
+def test_cache_rejects_a_non_finite_exp(monkeypatch):
+    signer = SM2Auth(session=None, credentials=credentials())  # type: ignore[arg-type]
+    signer._jwt = make_token({"exp": float("nan")})
+    signer._fetched_at = 0.0
+    monkeypatch.setattr(auth.time, "time", lambda: 10.0)
+    monkeypatch.setattr(auth.time, "monotonic", lambda: 10.0)
+    assert signer._is_cache_valid() is True
+
+
+def test_login_records_the_fetch_time(monkeypatch):
+    token = make_token({"sub": "user"})
+    session = FakeSession({"Code": 0, "Data": {"access_Jwt": token}})
+    signer = SM2Auth(session=session, credentials=credentials())  # type: ignore[arg-type]
+    monkeypatch.setattr(signer, "generate_signature", lambda: "p1=user")
+    monkeypatch.setattr(auth.time, "monotonic", lambda: 1234.5)
+    assert signer.get_jwt() == token
+    assert signer._fetched_at == 1234.5
+    monkeypatch.setattr(auth.time, "monotonic", lambda: 1400.0)
+    assert signer._is_cache_valid() is True
 
 
 SHARED_PRIVATE_KEY = "3945208f7b2144b13f36e38ac6d39f958893957e5c25d1c25d1c25d1c25d1c25"
@@ -137,9 +174,68 @@ def test_broken_shared_account_payload_raises_parse_error():
         signer._fetch_shared_account()
 
 
+def test_shared_account_rejects_a_non_object_payload():
+    signer = SM2Auth(  # type: ignore[arg-type]
+        session=FakeSession([]), credentials=shared_credentials()
+    )
+    with pytest.raises(ParseError):
+        signer._fetch_shared_account()
+
+
+def test_login_rejects_a_non_object_payload():
+    signer = SM2Auth(  # type: ignore[arg-type]
+        session=FakeSession([]), credentials=credentials()
+    )
+    with pytest.raises(ParseError):
+        signer.get_jwt()
+
+
 def test_login_error_reports_the_server_message():
     payload = {"Code": 0, "Mess": "成功", "Data": {"Result": 1, "Msg": "用户ID错误"}}
     signer = SM2Auth(session=FakeSession(payload), credentials=credentials())  # type: ignore[arg-type]
     with pytest.raises(AuthError) as excinfo:
         signer.get_jwt()
     assert "用户ID错误" in str(excinfo.value)
+
+
+def test_login_failure_hides_the_signed_query():
+    url = (
+        "https://example/v3/XINTFLg/SpecialSignIn"
+        "?p1=user&p2=deadbeef&p3=999&t=1&s=cafebabe"
+    )
+
+    class FailingSession:
+        def get(self, *_args, **_kwargs):
+            raise requests.ConnectionError(f"Max retries exceeded with url: {url}")
+
+    signer = SM2Auth(  # type: ignore[arg-type]
+        session=FailingSession(), credentials=credentials()
+    )
+    with pytest.raises(NetworkError) as excinfo:
+        signer.get_jwt()
+    message = str(excinfo.value)
+    assert "ConnectionError" in message
+    assert "p2=deadbeef" not in message
+    assert "s=cafebabe" not in message
+    assert excinfo.value.__cause__ is None
+
+
+class HtmlSession:
+    def get(self, *_args, **_kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"<html></html>"
+        return response
+
+
+def test_login_rejects_a_non_json_response():
+    signer = SM2Auth(session=HtmlSession(), credentials=credentials())  # type: ignore[arg-type]
+    with pytest.raises(ParseError):
+        signer.get_jwt()
+
+
+def test_shared_account_rejects_a_non_json_response():
+    key_only = Credentials(sys_id="999", app_private_key="00" * 32)
+    signer = SM2Auth(session=HtmlSession(), credentials=key_only)  # type: ignore[arg-type]
+    with pytest.raises(ParseError):
+        signer.get_jwt()

@@ -1,7 +1,7 @@
 import pytest
 
 from epower.config import Target
-from epower.errors import NotFoundError
+from epower.errors import NotFoundError, ParseError
 from epower.room import resolve_room
 
 
@@ -50,3 +50,54 @@ def test_unbound_room_is_rejected(api):
     api.room_meter = {"meterList": []}
     with pytest.raises(NotFoundError):
         resolve_room(api, target())
+
+
+def test_building_without_an_id_is_a_parse_error(api):
+    populate(api)
+    api.buildings = [{"ArchitectureName": "Dorm 04"}]
+    with pytest.raises(ParseError):
+        resolve_room(api, target())
+
+
+def test_room_without_an_id_is_a_parse_error(api):
+    populate(api)
+    api.rooms = [{"RoomName": "N4-316"}]
+    with pytest.raises(ParseError):
+        resolve_room(api, target())
+
+
+def test_meter_list_of_the_wrong_type_is_a_parse_error(api):
+    populate(api)
+    api.room_meter = {"meterList": "nope"}
+    with pytest.raises(ParseError):
+        resolve_room(api, target())
+
+
+def test_missing_meter_list_means_no_meter(api):
+    populate(api)
+    api.room_meter = {}
+    with pytest.raises(NotFoundError):
+        resolve_room(api, target())
+
+
+def test_empty_meter_id_is_rejected(api):
+    populate(api)
+    api.room_meter = {"meterList": [{"meterId": ""}]}
+    with pytest.raises(NotFoundError):
+        resolve_room(api, target())
+
+
+def test_multiple_meters_ask_for_an_explicit_one(api):
+    populate(api)
+    api.room_meter = {"meterList": [{"meterId": "m1"}, {"meterId": "m2"}]}
+    with pytest.raises(NotFoundError) as excinfo:
+        resolve_room(api, target())
+    assert "CCNU_METER_ID" in str(excinfo.value)
+
+
+def test_null_meter_id_is_rejected(api):
+    populate(api)
+    api.room_meter = {"meterList": [{"meterId": None}]}
+    with pytest.raises(NotFoundError) as excinfo:
+        resolve_room(api, target())
+    assert "None" not in str(excinfo.value)

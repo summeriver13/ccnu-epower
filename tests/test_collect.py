@@ -1,6 +1,12 @@
 from datetime import datetime
 
-from epower.collect import CST, UNKNOWN, collect_report, month_range
+from epower.collect import (
+    CST,
+    UNKNOWN,
+    collect_report,
+    extract_float,
+    month_range,
+)
 from epower.config import Target
 
 NOW = datetime(2025, 7, 11, 12, 0, tzinfo=CST)
@@ -21,6 +27,12 @@ def test_balance_fields_and_status(api):
     assert balance["remain_money"] == 12.5
     assert balance["meter_status"] == "online--closed"
     assert balance["raw"] == api.balance
+
+
+def test_extract_float_skips_non_finite_values():
+    assert extract_float({"a": "nan", "b": "2.5"}, "a", "b") == 2.5
+    assert extract_float({"a": "inf", "b": "-Infinity"}) is None
+    assert extract_float({"a": float("nan"), "b": float("inf")}) is None
 
 
 def test_day_value_overrides_balance_yesterday(api):
