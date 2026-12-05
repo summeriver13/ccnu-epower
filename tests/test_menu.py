@@ -94,6 +94,9 @@ def build_app():
     from epower.taskbar import TaskbarApp
 
     app = TaskbarApp()
+    # Pin the dark theme: CI runs on a light desktop, where the error red differs.
+    app.light = False
+    app.background = taskbar.DARK_TASKBAR
     app.band = FakeBand()
     app.menu = FakeMenu()
     return app
