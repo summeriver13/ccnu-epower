@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping, Optional
+
+from dotenv import find_dotenv, load_dotenv
 
 from .errors import ConfigError
 
@@ -24,7 +28,11 @@ PAY_URL_ENV = "CCNU_PAY_URL"
 
 DEFAULT_SYS_ID = "999"
 DEFAULT_LOG_LEVEL = "WARNING"
-DEFAULT_PAY_URL = "https://jnb.ccnu.edu.cn/ICBS_V2/"
+DEFAULT_PAY_URL = ""
+LOW_BALANCE_THRESHOLD_RMB = 20.0
+APP_NAME = "ccnu-epower"
+ENV_FILE_NAME = ".env"
+LOCAL_APP_DIR_ENV = "LOCALAPPDATA"
 
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_RETRIES = 3
@@ -73,12 +81,22 @@ class CliOptions:
     room: Optional[str] = None
 
 
+def log_level(raw: str) -> int:
+    """Return a logging level for a name, else the warning level.
+
+    getattr(logging, name) would return a module or a function for names like
+    root or basicConfig, and setLevel would then raise TypeError.
+    """
+    parsed = logging.getLevelName(raw.strip().upper())
+    return parsed if isinstance(parsed, int) else logging.WARNING
+
+
 def _source(env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
     return os.environ if env is None else env
 
 
 def pay_url_from_env(env: Optional[Mapping[str, str]] = None) -> str:
-    """Return the configured recharge page, or the platform home page."""
+    """Return the configured recharge page, or an empty string when unset."""
     return _source(env).get(PAY_URL_ENV, "").strip() or DEFAULT_PAY_URL
 
 
@@ -122,29 +140,34 @@ def resolve_target(
 ) -> Optional[Target]:
     """Combine CLI options and environment variables into one target.
 
-    CLI values win over environment values. Returns None when the caller
-    supplied no usable target.
+    Priority: an explicit meter ID, then any explicit room option (missing
+    fields fall back to the environment), then ``CCNU_METER_ID``, then the
+    four room environment variables. Returns None when no target is set.
+
+    Raises:
+        ConfigError: When an explicit room option leaves a field unfillable.
     """
     source = _source(env)
-    meter_id = (options.meter_id or "").strip() or source.get(METER_ID_ENV, "").strip()
+    meter_id = _clean(options.meter_id)
     if meter_id:
         return Target(meter_id=meter_id)
 
-    cli_ready = (
-        options.area and options.building and options.room and options.floor is not None
-    )
-    if cli_ready:
+    if _has_room_options(options):
         return Target(
-            area_id=(options.area or "").strip(),
-            building_name=(options.building or "").strip(),
-            floor=options.floor or 0,
-            room_name=(options.room or "").strip(),
+            area_id=_room_field(options.area, AREA_ENV, source),
+            building_name=_room_field(options.building, BUILDING_ENV, source),
+            floor=_room_floor(options.floor, source),
+            room_name=_room_field(options.room, ROOM_ENV, source),
         )
 
-    area = source.get(AREA_ENV, "").strip()
-    building = source.get(BUILDING_ENV, "").strip()
-    floor_raw = source.get(FLOOR_ENV, "").strip()
-    room = source.get(ROOM_ENV, "").strip()
+    env_meter_id = _clean(source.get(METER_ID_ENV))
+    if env_meter_id:
+        return Target(meter_id=env_meter_id)
+
+    area = _clean(source.get(AREA_ENV))
+    building = _clean(source.get(BUILDING_ENV))
+    floor_raw = _clean(source.get(FLOOR_ENV))
+    room = _clean(source.get(ROOM_ENV))
     if area and building and floor_raw and room:
         return Target(
             area_id=area,
@@ -153,3 +176,89 @@ def resolve_target(
             room_name=room,
         )
     return None
+
+
+def _clean(value: Optional[str]) -> str:
+    return (value or "").strip()
+
+
+def _has_room_options(options: CliOptions) -> bool:
+    return any(
+        value is not None
+        for value in (options.area, options.building, options.room, options.floor)
+    )
+
+
+def _room_field(
+    cli_value: Optional[str], env_name: str, source: Mapping[str, str]
+) -> str:
+    value = _clean(cli_value) or _clean(source.get(env_name))
+    if not value:
+        raise ConfigError(f"缺少房间参数：请用命令行提供，或设置 {env_name}")
+    return value
+
+
+def _room_floor(cli_floor: Optional[int], source: Mapping[str, str]) -> int:
+    if cli_floor is not None:
+        return cli_floor
+    raw = _clean(source.get(FLOOR_ENV))
+    if not raw:
+        raise ConfigError(f"缺少房间参数：请用命令行提供楼层，或设置 {FLOOR_ENV}")
+    return parse_floor(raw)
+
+
+def project_root() -> Optional[Path]:
+    """Return the repository root when the package runs from a source tree."""
+    root = Path(__file__).resolve().parents[2]
+    return root if (root / "pyproject.toml").exists() else None
+
+
+def find_env_file(explicit: Optional[str] = None) -> Optional[str]:
+    """Return the .env to load: explicit path, cwd chain, then source tree."""
+    if explicit:
+        return os.path.abspath(explicit)
+    found = find_dotenv(usecwd=True)
+    if found:
+        return found
+    root = project_root()
+    if root is None:
+        return None
+    candidate = root / ENV_FILE_NAME
+    return str(candidate) if candidate.is_file() else None
+
+
+def load_environment(explicit: Optional[str] = None) -> Optional[str]:
+    """Load the .env found for this run without overriding the real environment."""
+    path = find_env_file(explicit)
+    if path is not None and os.path.isfile(path):
+        load_dotenv(path)
+        return path
+    return None
+
+
+def data_dir(candidate: str) -> str:
+    """Return candidate when it is writable, else the per-user app directory.
+
+    The band starts from System32 at logon, where a relative directory cannot
+    be created, so the report and the log move under LOCALAPPDATA there.
+    """
+    if _is_writable(candidate):
+        return candidate
+    fallback = _local_app_dir()
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
+
+
+def _is_writable(path: str) -> bool:
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return False
+    return os.access(path, os.W_OK)
+
+
+def _local_app_dir() -> str:
+    base = os.getenv(LOCAL_APP_DIR_ENV) or os.path.join(
+        os.path.expanduser("~"), ".local", "share"
+    )
+    return os.path.join(base, APP_NAME)

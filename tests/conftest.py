@@ -1,12 +1,31 @@
-"""Shared fixtures: a duck-typed stand-in for the network client."""
+"""Shared fixtures: test isolation and a stand-in network client."""
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from typing import Any, Iterator
 
 import pytest
 
 from epower.errors import NetworkError
+
+ENV_PREFIX = "CCNU_"
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment() -> Iterator[None]:
+    """Keep host CCNU_* variables and .env loading out of every test."""
+    saved = {
+        name: value for name, value in os.environ.items() if name.startswith(ENV_PREFIX)
+    }
+    for name in saved:
+        del os.environ[name]
+    try:
+        yield
+    finally:
+        for name in [n for n in os.environ if n.startswith(ENV_PREFIX)]:
+            del os.environ[name]
+        os.environ.update(saved)
 
 
 class FakeAPI:

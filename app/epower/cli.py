@@ -3,39 +3,38 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
 import sys
+import tempfile
 import webbrowser
 from typing import Any, Optional, Sequence
 
 import requests
-from dotenv import load_dotenv
 
 from .auth import SM2Auth
 from .client import NewAPI
-from .collect import collect_report
+from .collect import UNKNOWN, collect_report
 from .config import (
     DEFAULT_LOG_LEVEL,
     LOG_LEVEL_ENV,
+    LOW_BALANCE_THRESHOLD_RMB,
     PAY_URL_ENV,
     CliOptions,
     Credentials,
     Target,
     credentials_from_env,
+    data_dir,
+    load_environment,
+    log_level,
     pay_url_from_env,
     resolve_target,
 )
 from .errors import CCNUEWError, ConfigError, NetworkError
-from .report import (
-    LOW_BALANCE_THRESHOLD_RMB,
-    format_kwh,
-    format_money,
-    format_value,
-    generate_json,
-)
-from .widget import pay_url, pay_values
+from .report import format_kwh, format_money, format_value, generate_json
+from .widget import pay_url, pay_values, web_url
 
 OUTPUT_DIR = "output"
 OUTPUT_FILE = "latest.json"
@@ -55,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  epower -m 1000.000000.1                # 电表 ID 直连\n"
             "  epower -a AREA -b BUILDING -f 1 -r ROOM  # 房间发现\n\n"
             "环境变量 (.env):\n"
-            "  CCNU_ACCOUNT_ID / CCNU_ACCOUNT_PASS 必填\n"
+            "  CCNU_ACCOUNT_ID / CCNU_ACCOUNT_PASS 账号密码\n"
+            "  CCNU_APP_PRIVATE_KEY 共享账号私钥（可代替账号密码）\n"
             "  CCNU_METER_ID 或 CCNU_AREA/CCNU_BUILDING/CCNU_FLOOR/CCNU_ROOM"
         ),
     )
@@ -67,6 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pay", action="store_true", help="打开电费充值页面，然后退出")
     parser.add_argument(
         "--print-pay-url", action="store_true", help="打印充值页面地址，然后退出"
+    )
+    parser.add_argument(
+        "--env-file", help="指定 .env 文件路径（默认从当前目录向上查找）"
     )
     return parser
 
@@ -83,10 +86,13 @@ def configure_stdout() -> None:
 def setup_logging() -> None:
     level_name = os.getenv(LOG_LEVEL_ENV, DEFAULT_LOG_LEVEL).upper()
     logging.basicConfig(
-        level=getattr(logging, level_name, logging.WARNING),
+        level=log_level(level_name),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    # urllib3 logs request URLs at DEBUG, and the login URL carries the
+    # password hash and the SM2 ciphertext.
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
 def build_session() -> requests.Session:
@@ -95,18 +101,38 @@ def build_session() -> requests.Session:
     return session
 
 
+def output_dir() -> str:
+    """Return the writable report directory, honouring the OUTPUT_DIR override."""
+    return data_dir(OUTPUT_DIR)
+
+
 def write_report(report: dict[str, Any]) -> str:
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    path = os.path.join(OUTPUT_DIR, OUTPUT_FILE)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(generate_json(report))
+    """Write the report atomically, so readers never see a partial file."""
+    directory = output_dir()
+    path = os.path.join(directory, OUTPUT_FILE)
+    temporary = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed below
+        "w",
+        encoding="utf-8",
+        dir=directory,
+        prefix=f".{OUTPUT_FILE}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    try:
+        with temporary as handle:
+            handle.write(generate_json(report))
+        os.replace(temporary.name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(temporary.name)
+        raise
     return path
 
 
 def cached_report() -> Optional[dict[str, Any]]:
     """Return the last report on disk, or None."""
     try:
-        with open(os.path.join(OUTPUT_DIR, OUTPUT_FILE), encoding="utf-8") as handle:
+        with open(os.path.join(output_dir(), OUTPUT_FILE), encoding="utf-8") as handle:
             return json.load(handle)
     except (OSError, ValueError):
         return None
@@ -125,15 +151,58 @@ def target_location(target: Optional[Target]) -> dict[str, Any]:
     }
 
 
-def pay_url_for(target: Optional[Target]) -> str:
-    """Return the recharge page, preferring the location in the last report."""
+def _report_location() -> dict[str, Any]:
+    """Return the location of the cached report, or an empty dict."""
     report = cached_report()
     location = report.get("location") if isinstance(report, dict) else None
-    return pay_url(pay_url_from_env(), pay_values(location or target_location(target)))
+    return location if isinstance(location, dict) else {}
+
+
+def _same_target(target: Target, location: dict[str, Any]) -> bool:
+    """Return True when the cached report covers the same meter or room."""
+    if target.meter_id and location.get("meter_id") == target.meter_id:
+        return True
+    room = (target.area_id, target.building_name, target.room_name)
+    if not all(room) or not target.floor:
+        return False
+    return (
+        location.get("area_id") == target.area_id
+        and location.get("building_name") == target.building_name
+        and location.get("room_name") == target.room_name
+        and location.get("floor") == target.floor
+    )
+
+
+def _report_extras(location: dict[str, Any]) -> dict[str, str]:
+    """Return the report-only pay fields, skipping unknown placeholders."""
+    values = pay_values(location)
+    return {
+        key: values[key]
+        for key in ("area_name", "room_id")
+        if values[key] and values[key] != UNKNOWN
+    }
+
+
+def pay_url_for(target: Optional[Target]) -> str:
+    """Return the recharge page for target, or for the last report when None.
+
+    A target only carries the fields the CLI and the environment know. The
+    cached report adds area_name and room_id for the same meter or the same
+    room only, so a report from another room never leaks into the address.
+    """
+    template = pay_url_from_env()
+    if target is None:
+        return pay_url(template, pay_values(_report_location()))
+    values = pay_values(target_location(target))
+    location = _report_location()
+    if _same_target(target, location):
+        values.update(_report_extras(location))
+    return pay_url(template, values)
 
 
 def open_url(url: str) -> None:
-    """Open a URL in the default browser."""
+    """Open an http(s) URL in the default browser."""
+    web_url(url)
     if sys.platform == "win32":
         os.startfile(url)  # noqa: S606
     else:
@@ -150,11 +219,16 @@ def pay_page(options: CliOptions, print_only: bool = False) -> int:
     url = pay_url_for(target)
     if not url:
         print(f"❌ 未配置充值页面：请在 .env 设置 {PAY_URL_ENV}")
+        print("   浏览器里打开平台，进充值页，把地址栏地址填进去。")
         return 1
     if print_only:
         print(url)
         return 0
-    open_url(url)
+    try:
+        open_url(url)
+    except ConfigError as exc:
+        print(f"❌ {exc}")
+        return 1
     print(f"🧾 已打开充值页面：{url}")
     return 0
 
@@ -214,11 +288,11 @@ def collect_once() -> dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    load_dotenv()
-    configure_stdout()
-    setup_logging()
     parser = build_parser()
     args = parser.parse_args(argv)
+    load_environment(args.env_file)
+    configure_stdout()
+    setup_logging()
     options = CliOptions(
         meter_id=args.meter_id,
         area=args.area,
