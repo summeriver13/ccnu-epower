@@ -14,9 +14,9 @@ terminal. Keep the balance on the Windows taskbar.
 > [!WARNING]
 > This project is not affiliated with, endorsed by, or supported by Central
 > China Normal University. It calls a private API that the university can
-> change or close at any time. Use it only with your own account and at a low
-> request rate. You are responsible for following the campus network and
-> platform terms.
+> change or close at any time. Use it only with an account you are allowed to
+> use, and at a low request rate. You are responsible for following the campus
+> network and platform terms.
 
 ## What you get
 
@@ -68,12 +68,24 @@ uv run epower
 
 ## Configuration
 
-The tool reads `.env` from the working directory. CLI arguments override it.
+Both entry points load `.env` before anything else. Without `--env-file`, the
+search walks from the current directory up to the filesystem root, then falls
+back to the `.env` at the repository root. Variables already exported in the
+shell win over the file. CLI arguments win over both.
+
+```bash
+uv run epower --env-file C:\path\to\.env
+uv run epower-band --env-file C:\path\to\.env
+```
 
 ### Target room
 
 Set `CCNU_METER_ID` for a direct query, or the four room variables for
 discovery. Building and room names match by substring.
+
+An explicit meter ID wins. Any room flag on the command line beats
+`CCNU_METER_ID`, and room flags left out fall back to the matching environment
+variable. `CCNU_METER_ID` beats the four room variables.
 
 ```ini
 CCNU_AREA=0004
@@ -84,7 +96,8 @@ CCNU_ROOM=ROOM-NAME
 
 ### Credentials
 
-Set one pair. Without it the tool stops with a configuration error.
+Set the password pair, or the shared-account key below. Without either the tool
+stops with a configuration error.
 
 ```ini
 CCNU_ACCOUNT_ID=your-account-id
@@ -124,7 +137,7 @@ terms.
 | `CCNU_LOG_LEVEL` | `WARNING` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `CCNU_REFRESH_MINUTES` | `60` | Band refresh interval |
 | `CCNU_BREATH` | `on` | `off` keeps the band a single colour |
-| `CCNU_PAY_URL` | frontend entry | Recharge page. See [Recharge page](#recharge-page) |
+| `CCNU_PAY_URL` | none | Recharge page. See [Recharge page](#recharge-page) |
 
 ## Usage
 
@@ -145,8 +158,11 @@ uv run epower -m 1000.000000.1
 | `-m`, `--meter-id` | Meter ID, skips room discovery |
 | `--pay` | Open the recharge page, then exit |
 | `--print-pay-url` | Print the recharge page address, then exit |
+| `--env-file` | Load this `.env` instead of the discovered one |
 
-The report goes to `output/latest.json` and overwrites the previous file.
+The report goes to `output/latest.json` and overwrites the previous file. When
+`output/` is not writable — the band starts in System32 at logon — the report
+and `band.log` move to `%LOCALAPPDATA%\ccnu-epower`.
 
 | Key | Meaning |
 | --- | --- |
@@ -157,8 +173,12 @@ The report goes to `output/latest.json` and overwrites the previous file.
 | `balance.meter_status` | Meter state reported by the platform |
 | `daily_usage` | Usage per day for the current month |
 | `monthly_bills` | Last three monthly bills |
-| `recharge_history` | Recharge orders |
+| `recharge_history` | Recharge orders, identifiers removed |
 | `errors` | Endpoints that failed during this run |
+
+`recharge_history` keeps only the display fields: order time, amount, state,
+payment type, and the price fields. Order numbers, bank references, and
+account IDs never reach the file.
 
 The command prints a warning when the balance is below 20 CNY.
 
@@ -188,6 +208,12 @@ placeholders:
 A placeholder stays in the address when its value is unknown, so a gap shows up
 instead of vanishing. Values are URL encoded.
 
+A command line target only carries the fields you typed, the matching
+environment variables, and the meter ID. `{area_name}` and `{room_id}` come
+from `output/latest.json` only when that report describes the same meter or the
+same room; a report from another room never leaks into the address. Without a
+target, `--pay` fills the address from the cached report itself.
+
 The account and the recharge flow live in the platform frontend, which the tool
 does not touch. To capture the deep link, open the platform on campus, walk to
 the recharge page, and copy the address bar with the field values replaced by
@@ -197,9 +223,10 @@ placeholders:
 CCNU_PAY_URL=https://example.edu/charge?meterId={meter_id}&roomId={room_id}
 ```
 
-The platform root answers with a bare `ok`, so the default points at the
-frontend entry instead. Point `CCNU_PAY_URL` at the recharge page itself once
-you have copied its address.
+The platform root answers with a bare `ok`, and the frontend sits at a path the
+tool cannot guess; a wrong guess answers 404. So there is no default: set
+`CCNU_PAY_URL` to the recharge page you copied from the address bar. With it
+unset, 去充值 shows a reminder instead of opening a dead page.
 
 ## Taskbar band
 
@@ -233,17 +260,24 @@ uv run epower-band --taskbar-align center   # app icons in the middle
 | 20 CNY or more | White text |
 | Below 20 CNY | Amber text, one system notification |
 | Balance missing | Red text |
+| Fetch failed, last balance kept | Amber text with a `⚠` mark |
+| First fetch still running | `获取中…` in the normal colour |
 
 - The band sits at the left edge, so the widest text has about 500 px of
   room before the app icons reach it.
 - Left click does nothing. Everything sits in the right-click menu.
 - Right click refreshes, opens the recharge page, opens the report, or quits.
-- The notification repeats only after the balance goes back above 20 CNY.
-  Windows drops balloons from hidden icons, so a tray icon shows for 15
-  seconds around the balloon and then goes away.
+- The notification repeats only after the balance goes back above 20 CNY. The
+  flag lives in `output/alert.json`, so restarting the band does not repeat the
+  balloon while the balance is still low. Windows drops balloons from hidden
+  icons, so a tray icon shows for 15 seconds around the balloon and then goes
+  away.
 - A refresh runs every 60 minutes. Set `CCNU_REFRESH_MINUTES` to change it.
-- A failed fetch retries after 5 minutes. The band stays red only while the
-  balance is unknown. A failed sub-query does not change the colour.
+- A failed fetch keeps the last balance on screen with a `⚠` mark and retries
+  after 5 minutes. Red appears only while no balance is known. A failed
+  sub-query does not change the colour.
+- The band follows a light or dark theme switch and a DPI change without a
+  restart.
 
 ### Breathing
 
@@ -270,7 +304,9 @@ uv run epower-band --uninstall-autostart
 ```
 
 Fill `.env` before you install the autostart entry. The band runs without a
-console, so a missing setting shows up in the band text.
+console, so a missing setting shows up in the band text. The Run key stores the
+resolved `.env` path as `--env-file`, so Explorer can start the band from any
+directory.
 
 ## Exit codes
 
