@@ -42,6 +42,9 @@ Row = Tuple[Optional[str], int, bool]
 Bounds = Tuple[int, int, int, int]
 
 CLASS_NAME = "EpowerBandMenu"
+WM_KEYDOWN = 0x0100
+WM_APP = 0x8000
+WM_CLOSE_POPUP = WM_APP + 1
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_RBUTTONDOWN = 0x0204
@@ -53,7 +56,10 @@ DT_LEFT = 0x0000
 MONITOR_DEFAULTTONEAREST = 2
 VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
+VK_ESCAPE = 0x1B
 PRESSED = 0x8000
+ELLIPSIS = "…"
+SCREEN_MARGIN_AT_96DPI = 24
 
 ROW_HEIGHT_AT_96DPI = 26
 PADDING_AT_96DPI = 14
@@ -78,6 +84,13 @@ user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
 
 
@@ -95,6 +108,30 @@ def popup_size(widths: Sequence[int], dpi: int = 96) -> Tuple[int, int]:
     pad = round(PADDING_AT_96DPI * dpi / 96)
     row = round(ROW_HEIGHT_AT_96DPI * dpi / 96)
     return max(widths, default=0) + 2 * pad, row * len(widths)
+
+
+def max_popup_width(work: Bounds, dpi: int = 96) -> int:
+    """Return the widest popup that still fits the work area."""
+    margin = round(SCREEN_MARGIN_AT_96DPI * dpi / 96)
+    return max(1, (work[2] - work[0]) - 2 * margin)
+
+
+def _text_width(dc: int, text: str) -> int:
+    size = wintypes.SIZE()
+    gdi32.GetTextExtentPoint32W(dc, text, len(text), ctypes.byref(size))
+    return size.cx
+
+
+def _ellipsize(dc: int, text: str, limit: int) -> str:
+    """Shorten a label to the width budget, marking the cut with an ellipsis."""
+    if limit <= 0:
+        return ""
+    if _text_width(dc, text) <= limit:
+        return text
+    head = text
+    while head and _text_width(dc, head + ELLIPSIS) > limit:
+        head = head[:-1]
+    return f"{head}{ELLIPSIS}" if head else ELLIPSIS
 
 
 def popup_origin(
@@ -136,10 +173,12 @@ class MenuWindow:
     def __init__(self) -> None:
         self.hwnd: Optional[int] = None
         self.rows: Sequence[Row] = ()
+        self.labels: List[str] = []
         self.widths: List[int] = []
         self.hover = -1
         self.dark = True
         self.on_choose: Optional[Callable[[int], None]] = None
+        self._generation = 0
         self._font: Optional[int] = None
         self._dpi = 96
         self._registered = False
@@ -161,13 +200,17 @@ class MenuWindow:
         self.dark = dark
         self.on_choose = on_choose
         self.hover = -1
+        self._generation += 1
         self._dpi = user32.GetDpiForWindow(owner) or 96
-        self._font = self._make_font()
-        self.widths = self._measure()
+        self._set_font()
+        work = self._work_area(owner)
+        pad = round(PADDING_AT_96DPI * self._dpi / 96)
+        limit = max(1, max_popup_width(work, self._dpi) - 2 * pad)
+        self.labels, self.widths = self._measure(limit)
         self._size = popup_size(self.widths, self._dpi)
         point = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(point))
-        x, y = popup_origin((point.x, point.y), self._size, self._work_area(owner))
+        x, y = popup_origin((point.x, point.y), self._size, work)
         user32.SetWindowPos(
             self.hwnd,
             HWND_TOPMOST,
@@ -193,7 +236,9 @@ class MenuWindow:
         finally:
             self._closing = False
             self.rows = ()
+            self.labels = []
             self.hover = -1
+            self._delete_font()
 
     def close_if_pressed_outside(self) -> bool:
         """Close the popup when a mouse button goes down outside it."""
@@ -210,8 +255,30 @@ class MenuWindow:
         user32.GetWindowRect(self.hwnd, ctypes.byref(box))
         if box.left <= point.x < box.right and box.top <= point.y < box.bottom:
             return False
-        self.hide()
-        return True
+        return self._request_close()
+
+    def close_if_escape(self) -> bool:
+        """Close the popup when Escape is down.
+
+        The window never activates, so it cannot receive WM_KEYDOWN; the band
+        tick polls the key instead.
+        """
+        if not self.hwnd or not self.rows:
+            return False
+        if not user32.GetAsyncKeyState(VK_ESCAPE) & PRESSED:
+            return False
+        return self._request_close()
+
+    def _request_close(self) -> bool:
+        """Ask the owning thread to hide the popup.
+
+        GetCapture is per thread, so the band tick thread cannot release a
+        capture held by the thread that created the window. Post the close
+        into that thread's message loop and let its wndproc hide the window.
+        """
+        if not self.hwnd:
+            return False
+        return bool(user32.PostMessageW(self.hwnd, WM_CLOSE_POPUP, 0, self._generation))
 
     def raise_up(self) -> None:
         """Push the popup back to the top of the z-order."""
@@ -235,6 +302,17 @@ class MenuWindow:
         work = info.rcWork
         return (work.left, work.top, work.right, work.bottom)
 
+    def _set_font(self) -> None:
+        """Build the text font for the current DPI, releasing the old one."""
+        self._delete_font()
+        self._font = self._make_font()
+
+    def _delete_font(self) -> None:
+        if not self._font:
+            return
+        gdi32.DeleteObject(self._font)
+        self._font = None
+
     def _make_font(self) -> int:
         return gdi32.CreateFontW(
             -round(TEXT_POINTS * self._dpi / 72),
@@ -253,18 +331,21 @@ class MenuWindow:
             "Segoe UI",
         )
 
-    def _measure(self) -> List[int]:
+    def _measure(self, limit: int) -> Tuple[List[str], List[int]]:
         dc = gdi32.CreateCompatibleDC(None)
-        old = gdi32.SelectObject(dc, self._font)
-        widths = []
-        for label, _, _ in self.rows:
-            size = wintypes.SIZE()
-            if label:
-                gdi32.GetTextExtentPoint32W(dc, label, len(label), ctypes.byref(size))
-            widths.append(size.cx)
-        gdi32.SelectObject(dc, old)
-        gdi32.DeleteDC(dc)
-        return widths
+        old = gdi32.SelectObject(dc, self._font) if self._font else None
+        labels: List[str] = []
+        widths: List[int] = []
+        try:
+            for label, _, _ in self.rows:
+                shown = _ellipsize(dc, label, limit) if label else ""
+                labels.append(shown)
+                widths.append(_text_width(dc, shown) if shown else 0)
+        finally:
+            if old:
+                gdi32.SelectObject(dc, old)
+            gdi32.DeleteDC(dc)
+        return labels, widths
 
     def _create(self, owner: int) -> bool:
         if self.hwnd and user32.IsWindow(self.hwnd):
@@ -310,7 +391,7 @@ class MenuWindow:
         self._fill(hdc, (0, 0, self._size[0], self._size[1]), background)
         row_height = self._size[1] // max(len(self.rows), 1)
         pad = round(PADDING_AT_96DPI * self._dpi / 96)
-        old = gdi32.SelectObject(hdc, self._font)
+        old = gdi32.SelectObject(hdc, self._font) if self._font else None
         gdi32.SetBkMode(hdc, TRANSPARENT)
         for index, (label, _, disabled) in enumerate(self.rows):
             top = index * row_height
@@ -323,11 +404,13 @@ class MenuWindow:
             gdi32.SetTextColor(
                 hdc, _colorref(DISABLED_TEXT if disabled else text_colour)
             )
+            shown = self.labels[index] if index < len(self.labels) else label
             box = wintypes.RECT(pad, top, self._size[0] - pad, top + row_height)
             user32.DrawTextW(
-                hdc, label, -1, ctypes.byref(box), DT_LEFT | DT_VCENTER | DT_SINGLELINE
+                hdc, shown, -1, ctypes.byref(box), DT_LEFT | DT_VCENTER | DT_SINGLELINE
             )
-        gdi32.SelectObject(hdc, old)
+        if old:
+            gdi32.SelectObject(hdc, old)
 
     def _fill(self, hdc: int, box: Bounds, colour: Tuple[int, int, int]) -> None:
         brush = gdi32.CreateSolidBrush(_colorref(colour))
@@ -336,6 +419,13 @@ class MenuWindow:
         gdi32.DeleteObject(brush)
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_CLOSE_POPUP:
+            if lparam == self._generation:
+                self.hide()
+            return 0
+        if msg == WM_KEYDOWN and wparam == VK_ESCAPE:
+            self.hide()
+            return 0
         if msg == WM_ERASEBKGND:
             return 1
         if msg == WM_PAINT:

@@ -107,13 +107,28 @@ def _capture(bounds: Rect) -> Optional[Tuple[int, int, bytes]]:
     if width <= 0 or height <= 0:
         return None
     screen = gdi32.CreateDCW("DISPLAY", None, None, None)
+    if not screen:
+        return None
     memory = gdi32.CreateCompatibleDC(screen)
+    if not memory:
+        gdi32.DeleteDC(screen)
+        return None
     bitmap = gdi32.CreateCompatibleBitmap(screen, width, height)
+    if not bitmap:
+        gdi32.DeleteDC(memory)
+        gdi32.DeleteDC(screen)
+        return None
+    old = gdi32.SelectObject(memory, bitmap)
     try:
-        gdi32.SelectObject(memory, bitmap)
         gdi32.BitBlt(memory, 0, 0, width, height, screen, left, top, CAPTURE_COPY)
+        # GetDIBits requires a bitmap that is not selected into any DC.
+        if old:
+            gdi32.SelectObject(memory, old)
+            old = None
         return width, height, _bits(memory, bitmap, width, height)
     finally:
+        if old:
+            gdi32.SelectObject(memory, old)
         gdi32.DeleteObject(bitmap)
         gdi32.DeleteDC(memory)
         gdi32.DeleteDC(screen)

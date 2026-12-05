@@ -162,6 +162,8 @@ gdi32.GetTextExtentPoint32W.argtypes = [
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 MONITOR_DEFAULTTONEAREST = 2
 SHELL_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "EpowerTaskbarBand")
+MB_OK = 0x00000000
+MB_ICONINFORMATION = 0x00000040
 GWL_STYLE = -16
 WS_CAPTION = 0x00C00000
 
@@ -170,6 +172,12 @@ user32.MonitorFromWindow.restype = wintypes.HMONITOR
 user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
 user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int]
+user32.MessageBoxW.argtypes = [
+    wintypes.HWND,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.UINT,
+]
 user32.GetWindowLongW.restype = ctypes.c_long
 user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 shell32.SHQueryUserNotificationState.restype = ctypes.c_long
@@ -242,6 +250,11 @@ def taskbar_present() -> bool:
     if not shell:
         return False
     return bool(user32.FindWindowExW(shell, None, "TrayNotifyWnd", None))
+
+
+def message_box(text: str, title: str = "ccnu-epower") -> None:
+    """Show an info box; the band runs without a console."""
+    user32.MessageBoxW(None, text, title, MB_OK | MB_ICONINFORMATION)
 
 
 def user_notification_state() -> int:

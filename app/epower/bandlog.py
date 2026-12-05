@@ -6,6 +6,8 @@ import logging
 import os
 import sys
 
+from .config import data_dir, log_level
+
 LOG_DIR = "output"
 LOG_FILE = "band.log"
 LOG_LEVEL_ENV = "CCNU_LOG_LEVEL"
@@ -21,17 +23,24 @@ def silence_streams() -> None:
 
 
 def setup() -> logging.Logger:
-    """Send the band log to output/band.log and return the band logger."""
+    """Send the band log to the writable output dir and return the band logger.
+
+    pythonw has no console, so an unusable log directory must not raise.
+    """
     logger = logging.getLogger("ccnu_epower.band")
     if logger.handlers:
         return logger
-    os.makedirs(LOG_DIR, exist_ok=True)
-    handler = logging.FileHandler(
-        os.path.join(LOG_DIR, LOG_FILE), encoding="utf-8", delay=True
-    )
+    level = os.getenv(LOG_LEVEL_ENV, DEFAULT_LEVEL).strip().upper()
+    logger.setLevel(log_level(level))
+    try:
+        directory = data_dir(LOG_DIR)
+        handler = logging.FileHandler(
+            os.path.join(directory, LOG_FILE), encoding="utf-8", delay=True
+        )
+    except OSError:
+        return logger
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
     )
     logger.addHandler(handler)
-    logger.setLevel(os.getenv(LOG_LEVEL_ENV, DEFAULT_LEVEL).upper())
     return logger

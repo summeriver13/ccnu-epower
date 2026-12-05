@@ -74,6 +74,25 @@ class Band:
         if not self.shell or not tray:
             return False
         self._dpi = user32.GetDpiForWindow(self.shell) or 96
+        self._set_font()
+        self._register()
+        if not self._place():
+            return False
+        return bool(user32.IsWindow(self.hwnd))
+
+    def _register(self) -> None:
+        if self._registered:
+            return
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.lpszClassName = "EpowerTaskbarBand"
+        user32.RegisterClassW(ctypes.byref(wc))
+        self._registered = True
+
+    def _set_font(self) -> None:
+        """Build the text font for the current DPI, releasing the old one."""
+        self._delete_font()
         self._font = gdi32.CreateFontW(
             -round(FONT_POINTS * self._dpi / 72),
             0,
@@ -90,20 +109,25 @@ class Band:
             0,
             "Segoe UI",
         )
-        self._register()
-        if not self._place():
-            return False
-        return bool(user32.IsWindow(self.hwnd))
 
-    def _register(self) -> None:
-        if self._registered:
+    def _delete_font(self) -> None:
+        if not self._font:
             return
-        wc = WNDCLASSW()
-        wc.lpfnWndProc = self._proc
-        wc.hInstance = kernel32.GetModuleHandleW(None)
-        wc.lpszClassName = "EpowerTaskbarBand"
-        user32.RegisterClassW(ctypes.byref(wc))
-        self._registered = True
+        gdi32.DeleteObject(self._font)
+        self._font = None
+
+    def _update_dpi(self) -> bool:
+        """Rebuild the font when the taskbar moved to another DPI screen."""
+        if not self.shell:
+            return False
+        dpi = user32.GetDpiForWindow(self.shell) or 96
+        if dpi == self._dpi and self._font is not None:
+            return False
+        self._dpi = dpi
+        self._set_font()
+        if self.hwnd and self.shown:
+            user32.InvalidateRect(self.hwnd, None, True)
+        return True
 
     def _scaled(self, value: int) -> int:
         return round(value * self._dpi / 96)
@@ -118,6 +142,7 @@ class Band:
         return size.cx + 2 * self._scaled(BAND_PADDING_AT_96DPI)
 
     def _place(self) -> bool:
+        self._update_dpi()
         x = self.slot_left()
         if not x or not self.shell:
             return False
@@ -171,6 +196,7 @@ class Band:
 
     def fit(self, texts: Sequence[str], color: Color) -> Optional[str]:
         """Show the widest text that clears the taskbar icons."""
+        self._update_dpi()
         chosen = fitting_text(texts, self._width, self._free_width(texts[0]))
         if chosen is None:
             self.hide()
@@ -189,12 +215,14 @@ class Band:
         if changed:
             user32.InvalidateRect(self.hwnd, None, True)
 
-    def repaint(self, color: Color) -> None:
-        """Recolour the band without moving it."""
-        if color == self.color:
-            return
+    def repaint(self, color: Color, background: Optional[Color] = None) -> None:
+        """Recolour the band without moving it, optionally on a new background."""
+        changed = color != self.color
+        if background is not None and background != self.background:
+            self.background = background
+            changed = True
         self.color = color
-        if self.hwnd and self.shown:
+        if changed and self.hwnd and self.shown:
             user32.InvalidateRect(self.hwnd, None, True)
 
     def hide(self) -> None:
@@ -222,6 +250,7 @@ class Band:
         if self.hwnd:
             user32.DestroyWindow(self.hwnd)
             self.hwnd = None
+        self._delete_font()
 
     def run(self) -> None:
         """Pump messages until the window is destroyed."""

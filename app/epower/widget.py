@@ -5,17 +5,20 @@ from __future__ import annotations
 import math
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+from .config import LOW_BALANCE_THRESHOLD_RMB
+from .errors import ConfigError
 
 REFRESH_ENV = "CCNU_REFRESH_MINUTES"
 DEFAULT_REFRESH_MINUTES = 60
 RETRY_MINUTES = 5
-LOW_BALANCE_THRESHOLD_RMB = 20.0
 BAND_LABEL = "电费"
 PENDING_TEXT = "获取中…"
 FAILED_TEXT = "取数失败"
+STALE_MARK = "⚠"
 
 COLOR_OK_DARK = (255, 255, 255)
 COLOR_OK_LIGHT = (32, 32, 32)
@@ -34,6 +37,7 @@ BREATH_STILL = 0.0
 BREATH_NONE = 0.0
 BREATH_OFF_VALUES = ("off", "0", "false", "no")
 STALE_READING_HOURS = 24.0
+CST = timezone(timedelta(hours=8))
 METER_ONLINE_MARK = "在线"
 READ_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 FULL_CIRCLE = 2.0 * math.pi
@@ -47,6 +51,7 @@ PAY_KEYS = (
     "room_name",
     "room_id",
 )
+ALLOWED_URL_SCHEMES = ("http", "https")
 
 Color = Tuple[int, int, int]
 
@@ -70,14 +75,20 @@ def room_name(report: Optional[Mapping[str, Any]]) -> str:
     return name if isinstance(name, str) else ""
 
 
-def band_text(report: Optional[Mapping[str, Any]]) -> str:
+def band_text(report: Optional[Mapping[str, Any]], failed: bool = False) -> str:
     """Return the text drawn on the taskbar, such as 电费 南1-101 \u00a574.39."""
-    return band_text_variants(report)[0]
+    return band_text_variants(report, failed)[0]
 
 
-def band_text_variants(report: Optional[Mapping[str, Any]]) -> Tuple[str, ...]:
-    """Return the band texts from the widest to the narrowest."""
-    tail = tail_text(report)
+def band_text_variants(
+    report: Optional[Mapping[str, Any]], failed: bool = False
+) -> Tuple[str, ...]:
+    """Return the band texts from the widest to the narrowest.
+
+    A failed refresh marks the last known balance, so the band never passes
+    stale numbers off as fresh ones.
+    """
+    tail = tail_text(report, failed)
     room = room_name(report)
     variants = [f"{BAND_LABEL} {tail}"]
     if room:
@@ -87,14 +98,19 @@ def band_text_variants(report: Optional[Mapping[str, Any]]) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(variants))
 
 
-def tail_text(report: Optional[Mapping[str, Any]]) -> str:
-    """Return the part of the band text that carries the balance."""
+def tail_text(report: Optional[Mapping[str, Any]], failed: bool = False) -> str:
+    """Return the part of the band text that carries the balance.
+
+    Before the first fetch the band waits; after a failure it says so, and a
+    surviving balance carries the stale mark.
+    """
     if report is None:
-        return PENDING_TEXT
+        return FAILED_TEXT if failed else PENDING_TEXT
     value = balance_value(report)
     if value is None:
         return FAILED_TEXT
-    return f"\u00a5{value:.2f}"
+    tail = f"\u00a5{value:.2f}"
+    return f"{tail} {STALE_MARK}" if failed else tail
 
 
 def fitting_text(
@@ -107,17 +123,32 @@ def fitting_text(
     return None
 
 
-def text_color(report: Optional[Mapping[str, Any]], light_taskbar: bool) -> Color:
+def text_color(
+    report: Optional[Mapping[str, Any]],
+    light_taskbar: bool,
+    failed: bool = False,
+) -> Color:
     """Return the text colour for the current balance state."""
     normal = COLOR_OK_LIGHT if light_taskbar else COLOR_OK_DARK
+    if failed:
+        return (
+            COLOR_LOW
+            if balance_value(report) is not None
+            else _error_color(light_taskbar)
+        )
     if report is None:
         return normal
     value = balance_value(report)
     if value is None:
-        return COLOR_ERROR if not light_taskbar else (185, 28, 28)
+        return _error_color(light_taskbar)
     if value < LOW_BALANCE_THRESHOLD_RMB:
         return COLOR_LOW
     return normal
+
+
+def _error_color(light_taskbar: bool) -> Color:
+    """Return the red that stays readable on this taskbar theme."""
+    return COLOR_ERROR if not light_taskbar else (185, 28, 28)
 
 
 def alert_due(value: Optional[float], alerted: bool) -> bool:
@@ -192,22 +223,67 @@ def _meter_online(report: Optional[Mapping[str, Any]]) -> bool:
 def _reading_is_stale(
     report: Optional[Mapping[str, Any]], now: Optional[datetime]
 ) -> bool:
-    """Return True when the last meter reading is older than a day."""
+    """Return True when the last meter reading is older than a day.
+
+    The platform reports CST without a timezone, so a naive timestamp is
+    treated as CST and an aware one is converted before the comparison.
+    """
     raw = _balance(report).get("last_read_time")
     if not isinstance(raw, str) or not raw:
         return False
     try:
         read_at = datetime.strptime(raw, READ_TIME_FORMAT)
     except ValueError:
-        return False
-    current = now or datetime.now()
-    return (current - read_at).total_seconds() > STALE_READING_HOURS * 3600.0
+        try:
+            read_at = datetime.fromisoformat(_iso_timestamp(raw))
+        except ValueError:
+            return False
+    current = now or datetime.now(CST)
+    elapsed = _cst(current) - _cst(read_at)
+    return elapsed.total_seconds() > STALE_READING_HOURS * 3600.0
+
+
+def _iso_timestamp(raw: str) -> str:
+    """Turn the Z suffix into +00:00, which Python 3.9 can parse."""
+    return f"{raw[:-1]}+00:00" if raw.endswith("Z") else raw
+
+
+def _cst(moment: datetime) -> datetime:
+    """Attach CST to a naive timestamp, or convert an aware one."""
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=CST)
+    return moment.astimezone(CST)
 
 
 def pay_values(location: Optional[Mapping[str, Any]]) -> dict[str, str]:
-    """Return the placeholder values a payment page template can use."""
+    """Return the placeholder values a payment page template can use.
+
+    Floor 0 or "0" means the room was not discovered, so the placeholder
+    stays in the address instead of reading as a real floor.
+    """
     source = location or {}
-    return {key: str(source.get(key, "") or "") for key in PAY_KEYS}
+    values = {key: _pay_value(source.get(key)) for key in PAY_KEYS}
+    if _floor_unknown(source.get("floor")):
+        values["floor"] = ""
+    return values
+
+
+def _pay_value(value: Any) -> str:
+    return "" if value is None or value == "" else str(value)
+
+
+def _floor_unknown(value: Any) -> bool:
+    return value is None or value == "" or value == 0 or value == "0"
+
+
+def web_url(url: str) -> str:
+    """Return the URL when it uses http or https, else raise ConfigError."""
+    scheme = urlsplit(url.strip()).scheme.lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
+        raise ConfigError(
+            f"充值页面协议不受支持：{scheme or '缺失'}（仅支持 http/https）"
+        )
+    return url
 
 
 def pay_url(template: str, values: Mapping[str, str]) -> str:
@@ -237,9 +313,10 @@ def band_color(
     seconds: float,
     light_taskbar: bool,
     breathing: bool = True,
+    failed: bool = False,
 ) -> Color:
     """Return the band colour at this moment, the breath included."""
-    base = text_color(report, light_taskbar)
+    base = text_color(report, light_taskbar, failed)
     if not breathing:
         return base
     period, depth = breath_profile(report)
@@ -261,9 +338,15 @@ def refresh_minutes(env: Optional[Mapping[str, str]] = None) -> int:
 
 
 def next_refresh_minutes(
-    report: Optional[Mapping[str, Any]], env: Optional[Mapping[str, str]] = None
+    report: Optional[Mapping[str, Any]],
+    env: Optional[Mapping[str, str]] = None,
+    failed: bool = False,
 ) -> int:
-    """Return the wait before the next fetch, short after a failed one."""
-    if report is None or report.get("errors"):
+    """Return the wait before the next fetch, short after a failed one.
+
+    Only a missing balance or a wholly failed refresh retries soon; a report
+    whose recharge history or bills failed still has a usable balance.
+    """
+    if failed or report is None or balance_value(report) is None:
         return RETRY_MINUTES
     return refresh_minutes(env)
