@@ -182,9 +182,12 @@ class TaskbarApp:
         self.band.repaint(self._color(), self.background)
 
     def _track_fullscreen(self, win32: Any) -> None:
-        """Hide the band while a fullscreen app owns the screen."""
+        """Hide the band while a fullscreen app owns its monitor."""
+        coverage = win32.foreground_coverage(self.band.hwnd or self.band.shell)
         fullscreen = fullscreen_active(
-            win32.user_notification_state(), win32.foreground_covers_monitor()
+            win32.user_notification_state(),
+            coverage.covers_monitor,
+            coverage.on_monitor,
         )
         if fullscreen == self.fullscreen:
             return

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 Color = Tuple[int, int, int]
 
@@ -40,6 +40,7 @@ DT_SINGLELINE = 0x0020
 TRANSPARENT = 1
 SWP_SHOWWINDOW = 0x0040
 SWP_HIDEWINDOW = 0x0080
+SW_HIDE = 0
 
 
 FONT_POINTS = 9
@@ -160,18 +161,44 @@ gdi32.GetTextExtentPoint32W.argtypes = [
     ctypes.c_void_p,
 ]
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
 MONITOR_DEFAULTTONEAREST = 2
-SHELL_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "EpowerTaskbarBand")
+GA_ROOT = 2
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
+FULLSCREEN_TOLERANCE = 2
+SHELL_CLASSES = (
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "EpowerTaskbarBand",
+    "EpowerBandMenu",
+    "EpowerNotify",
+)
 MB_OK = 0x00000000
 MB_ICONINFORMATION = 0x00000040
 GWL_STYLE = -16
 WS_CAPTION = 0x00C00000
 
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetShellWindow.restype = wintypes.HWND
+user32.GetDesktopWindow.restype = wintypes.HWND
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.MonitorFromWindow.restype = wintypes.HMONITOR
 user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.MessageBoxW.argtypes = [
     wintypes.HWND,
     wintypes.LPCWSTR,
@@ -182,6 +209,13 @@ user32.GetWindowLongW.restype = ctypes.c_long
 user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 shell32.SHQueryUserNotificationState.restype = ctypes.c_long
 shell32.SHQueryUserNotificationState.argtypes = [ctypes.c_void_p]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+dwmapi.DwmGetWindowAttribute.argtypes = [
+    wintypes.HWND,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+]
 kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 
@@ -265,37 +299,148 @@ def user_notification_state() -> int:
     return state.value
 
 
-def monitor_rect(hwnd: int) -> Tuple[int, int, int, int]:
-    """Return the full bounds of the monitor that holds the window."""
+def _monitor_info(hwnd: int) -> Optional[MONITORINFO]:
+    """Return the monitor info for a window, or None when unavailable."""
     monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
     info = MONITORINFO()
     info.cbSize = ctypes.sizeof(MONITORINFO)
     if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return None
+    return info
+
+
+def monitor_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    """Return the full bounds of the monitor that holds the window."""
+    info = _monitor_info(hwnd)
+    if info is None:
         return (0, 0, 0, 0)
     box = info.rcMonitor
     return (box.left, box.top, box.right, box.bottom)
 
 
-def foreground_covers_monitor() -> bool:
-    """Return True when the foreground window fills its monitor."""
+def _monitor_work_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    """Return the work area of the monitor that holds the window."""
+    info = _monitor_info(hwnd)
+    if info is None:
+        return (0, 0, 0, 0)
+    box = info.rcWork
+    return (box.left, box.top, box.right, box.bottom)
+
+
+class ForegroundCoverage(NamedTuple):
+    """Where the foreground root sits relative to the band's monitor."""
+
+    covers_monitor: bool
+    on_monitor: bool
+
+
+def foreground_coverage(anchor: Optional[int] = None) -> ForegroundCoverage:
+    """Measure the foreground root against the monitor that holds anchor.
+
+    The anchor is the band or taskbar window. When it is missing, the
+    foreground window's own monitor is the reference.
+    """
+    root = _foreground_root()
+    if not root:
+        return ForegroundCoverage(False, False)
+    reference = anchor or root
+    monitor = monitor_rect(reference)
+    if monitor == (0, 0, 0, 0):
+        return ForegroundCoverage(False, False)
+    on_monitor = monitor_rect(root) == monitor
+    bounds = _dwm_window_rect(root) or _window_rect(root)
+    covers = _covers_monitor(root, bounds, monitor, reference)
+    return ForegroundCoverage(covers, on_monitor)
+
+
+def _foreground_root() -> Optional[int]:
+    """Return the visible, uncloaked root of the foreground window."""
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return False
-    name = ctypes.create_unicode_buffer(64)
-    user32.GetClassNameW(hwnd, name, 64)
-    if name.value in SHELL_CLASSES:
-        return False
-    if user32.GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION:
-        return False
-    left, top, right, bottom = _window_rect(hwnd)
-    mleft, mtop, mright, mbottom = monitor_rect(hwnd)
-    return (
-        left <= mleft
-        and top <= mtop
-        and right >= mright
-        and bottom >= mbottom
-        and (right - left) > 0
+        return None
+    shell = user32.GetShellWindow()
+    desktop = user32.GetDesktopWindow()
+    if hwnd in (shell, desktop):
+        return None
+    root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+    if root in (shell, desktop):
+        return None
+    if not user32.IsWindowVisible(root) or user32.IsIconic(root):
+        return None
+    if _class_name(root) in SHELL_CLASSES:
+        return None
+    if _is_cloaked(root):
+        return None
+    return root
+
+
+def _class_name(hwnd: int) -> str:
+    """Return the window class name."""
+    name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, name, len(name))
+    return name.value
+
+
+def _is_cloaked(hwnd: int) -> bool:
+    """Return True when DWM cloaks the window, as for suspended UWP apps."""
+    cloaked = wintypes.DWORD()
+    result = dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
     )
+    return result == 0 and bool(cloaked.value)
+
+
+def _dwm_window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Return the visible frame bounds DWM uses, or None when unavailable."""
+    box = wintypes.RECT()
+    result = dwmapi.DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        ctypes.byref(box),
+        ctypes.sizeof(box),
+    )
+    if result != 0 or box.right <= box.left or box.bottom <= box.top:
+        return None
+    return (box.left, box.top, box.right, box.bottom)
+
+
+def _covers_monitor(
+    hwnd: int,
+    bounds: Tuple[int, int, int, int],
+    monitor: Tuple[int, int, int, int],
+    reference: int,
+) -> bool:
+    """Return True when bounds fill monitor, guarding a plain maximized window."""
+    if _is_plain_maximized(hwnd, monitor, reference):
+        return False
+    left, top, right, bottom = bounds
+    mleft, mtop, mright, mbottom = monitor
+    return (
+        left <= mleft + FULLSCREEN_TOLERANCE
+        and top <= mtop + FULLSCREEN_TOLERANCE
+        and right >= mright - FULLSCREEN_TOLERANCE
+        and bottom >= mbottom - FULLSCREEN_TOLERANCE
+        and right > left
+        and bottom > top
+    )
+
+
+def _is_plain_maximized(
+    hwnd: int,
+    monitor: Tuple[int, int, int, int],
+    reference: int,
+) -> bool:
+    """Return True for a maximized captioned window when the taskbar hides.
+
+    With auto-hide the work area equals the monitor, so a maximized window
+    looks exactly like a fullscreen one. QUNS_BUSY still covers real fullscreen
+    apps on the same monitor; this guard only protects the geometry fallback.
+    """
+    if not user32.IsZoomed(hwnd):
+        return False
+    if not user32.GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION:
+        return False
+    return _monitor_work_rect(reference) == monitor
 
 
 def _window_rect(hwnd: int) -> Tuple[int, int, int, int]:

@@ -82,6 +82,8 @@ user32.MonitorFromWindow.restype = wintypes.HMONITOR
 user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.PostMessageW.restype = wintypes.BOOL
@@ -239,6 +241,10 @@ class MenuWindow:
             self.labels = []
             self.hover = -1
             self._delete_font()
+
+    def visible(self) -> bool:
+        """Return whether the popup is still on screen."""
+        return bool(self.hwnd and user32.IsWindowVisible(self.hwnd))
 
     def close_if_pressed_outside(self) -> bool:
         """Close the popup when a mouse button goes down outside it."""

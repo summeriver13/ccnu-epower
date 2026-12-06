@@ -42,8 +42,13 @@ class BandMenu:
             self.open.set()
 
     def poll(self) -> None:
-        """Close the menu on Escape or on a click outside it."""
-        if self._window.close_if_escape() or self._window.close_if_pressed_outside():
+        """Close the menu when it vanished, on Escape, or on an outside click."""
+        if (
+            not self._window.visible()
+            or not self._window.rows
+            or self._window.close_if_escape()
+            or self._window.close_if_pressed_outside()
+        ):
             self.open.clear()
 
     def raise_up(self) -> None:

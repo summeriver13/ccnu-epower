@@ -302,9 +302,17 @@ def pay_url(template: str, values: Mapping[str, str]) -> str:
     return PAY_PLACEHOLDER.sub(fill, template)
 
 
-def fullscreen_active(state: int, covers_monitor: bool) -> bool:
-    """Return True when a fullscreen app owns the screen and the band must go."""
-    return state in FULLSCREEN_STATES or covers_monitor
+def fullscreen_active(state: int, covers_monitor: bool, on_monitor: bool) -> bool:
+    """Return True when a fullscreen app owns the band's monitor.
+
+    QUNS_BUSY is not tied to a monitor, so it only hides the band when the
+    foreground root sits on the same monitor. A geometry match always wins,
+    even when the root monitor differs. D3D fullscreen and presentation mode
+    stay global.
+    """
+    if state in FULLSCREEN_STATES or covers_monitor:
+        return True
+    return state == 2 and on_monitor
 
 
 def band_color(

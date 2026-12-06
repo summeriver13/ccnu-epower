@@ -21,6 +21,7 @@ from .win32 import (
     MA_NOACTIVATE,
     PAINTSTRUCT,
     SIZE,
+    SW_HIDE,
     SWP_HIDEWINDOW,
     SWP_NOACTIVATE,
     SWP_SHOWWINDOW,
@@ -226,12 +227,12 @@ class Band:
             user32.InvalidateRect(self.hwnd, None, True)
 
     def hide(self) -> None:
-        """Take the band off the taskbar."""
+        """Take the band off the taskbar without depending on placement."""
         if not self.shown:
             return
         self.shown = False
         if self.hwnd:
-            self._place()
+            user32.ShowWindow(self.hwnd, SW_HIDE)
 
     def _free_width(self, widest: str) -> int:
         gap = self._scaled(BAND_GAP_AT_96DPI)

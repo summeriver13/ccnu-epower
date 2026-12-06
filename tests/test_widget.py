@@ -184,12 +184,14 @@ def meter_report(money=74.39, status="电表-在线--合闸", read_at=None):
 
 
 def test_fullscreen_goes_by_the_shell_state_or_by_the_geometry():
-    assert fullscreen_active(5, False) is False
-    assert fullscreen_active(2, False) is False
-    assert fullscreen_active(3, False) is True
-    assert fullscreen_active(4, False) is True
-    assert fullscreen_active(0, True) is True
-    assert fullscreen_active(5, True) is True
+    assert fullscreen_active(5, False, True) is False
+    assert fullscreen_active(2, False, True) is True
+    assert fullscreen_active(2, False, False) is False
+    assert fullscreen_active(2, True, False) is True
+    assert fullscreen_active(3, False, False) is True
+    assert fullscreen_active(4, False, False) is True
+    assert fullscreen_active(0, True, True) is True
+    assert fullscreen_active(5, True, True) is True
 
 
 def test_breath_profile_breathes_when_online_and_safe():

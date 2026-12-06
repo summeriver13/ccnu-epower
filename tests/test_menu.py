@@ -79,7 +79,11 @@ def desktop_not_fullscreen(monkeypatch):
     from epower import win32
 
     monkeypatch.setattr(win32, "user_notification_state", lambda: 5)
-    monkeypatch.setattr(win32, "foreground_covers_monitor", lambda: False)
+    monkeypatch.setattr(
+        win32,
+        "foreground_coverage",
+        lambda anchor=None: win32.ForegroundCoverage(False, False),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -206,6 +210,64 @@ def test_close_message_hides_the_popup_in_its_own_thread(monkeypatch):
     assert calls == ["release", ("show", 7, popup.SW_HIDE), ("delete", 5)]
     assert window.rows == ()
     assert window._font is None
+
+
+def test_poll_clears_open_when_the_popup_is_not_visible(monkeypatch):
+    menu = BandMenu(lambda command: None)
+    menu.open.set()
+    monkeypatch.setattr(menu._window, "visible", lambda: False)
+    close_calls = []
+    monkeypatch.setattr(
+        menu._window,
+        "close_if_escape",
+        lambda: close_calls.append("escape") or False,
+    )
+    monkeypatch.setattr(
+        menu._window,
+        "close_if_pressed_outside",
+        lambda: close_calls.append("outside") or False,
+    )
+    menu.poll()
+    assert not menu.open.is_set()
+    assert close_calls == []
+
+
+def test_poll_clears_open_when_the_popup_has_no_rows(monkeypatch):
+    menu = BandMenu(lambda command: None)
+    menu.open.set()
+    monkeypatch.setattr(menu._window, "visible", lambda: True)
+    menu.poll()
+    assert not menu.open.is_set()
+
+
+def test_poll_keeps_open_while_the_popup_is_visible(monkeypatch):
+    menu = BandMenu(lambda command: None)
+    menu.open.set()
+    menu._window.rows = (("x", 0, False),)
+    monkeypatch.setattr(menu._window, "visible", lambda: True)
+    monkeypatch.setattr(menu._window, "close_if_escape", lambda: False)
+    monkeypatch.setattr(menu._window, "close_if_pressed_outside", lambda: False)
+    menu.poll()
+    assert menu.open.is_set()
+
+
+def test_menu_window_visible_checks_the_hwnd(monkeypatch):
+    from epower import popup
+
+    class FakeUser32:
+        def __init__(self, visible):
+            self.visible = visible
+
+        def IsWindowVisible(self, _hwnd):
+            return self.visible
+
+    window = popup.MenuWindow()
+    assert window.visible() is False
+    window.hwnd = 7
+    monkeypatch.setattr(popup, "user32", FakeUser32(1))
+    assert window.visible() is True
+    monkeypatch.setattr(popup, "user32", FakeUser32(0))
+    assert window.visible() is False
 
 
 def test_outside_click_also_posts_the_close(monkeypatch):
@@ -352,6 +414,38 @@ def test_step_hides_the_band_while_fullscreen_and_restores_it(monkeypatch):
     app._step(1)
     assert app.band.calls == ["hide", "fit", "repaint"]
     assert app.fullscreen is False
+
+
+def test_step_hides_on_a_busy_fullscreen_on_the_same_monitor(monkeypatch):
+    from epower import win32
+
+    app = build_app()
+    monkeypatch.setattr(win32, "user_notification_state", lambda: 2)
+    monkeypatch.setattr(
+        win32,
+        "foreground_coverage",
+        lambda anchor=None: win32.ForegroundCoverage(False, True),
+    )
+    app._step(0)
+    assert app.band.calls == ["hide"]
+    assert app.fullscreen is True
+
+
+def test_step_keeps_the_band_on_a_busy_fullscreen_on_another_monitor(monkeypatch):
+    from epower import win32
+
+    app = build_app()
+    monkeypatch.setattr(win32, "user_notification_state", lambda: 2)
+    monkeypatch.setattr(
+        win32,
+        "foreground_coverage",
+        lambda anchor=None: win32.ForegroundCoverage(False, False),
+    )
+    monkeypatch.setattr(win32, "is_above", lambda window, other: True)
+    app._step(0)
+    assert "hide" not in app.band.calls
+    assert app.fullscreen is False
+    assert app.band.calls == ["repaint", "fit"]
 
 
 def test_step_follows_a_taskbar_theme_switch(monkeypatch):
